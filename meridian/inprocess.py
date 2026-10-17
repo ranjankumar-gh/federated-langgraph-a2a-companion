@@ -24,6 +24,8 @@ class ClaimState(TypedDict, total=False):
     days_to_report: int
     prior_claims: int
     damaged_parts: list[str]
+    policy: dict[str, Any]  # the policy record the cover check read (Chapter 2)
+    covered_parts: list[str]
     fraud_score: float  # 0-100: the scale the Claims threshold was written against
     fraud_signals: list[str]
     repair_estimate: float
