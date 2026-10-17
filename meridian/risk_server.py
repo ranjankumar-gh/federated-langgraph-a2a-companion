@@ -17,7 +17,8 @@ Risk publishes its seam terms on its card (Chapter 4): the score is on 0-100.
 """
 
 import asyncio
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import date
 from typing import Any, TypedDict
@@ -32,13 +33,14 @@ from langgraph.types import interrupt
 from starlette.types import ASGIApp
 
 from meridian.agents import screen_fraud
-from meridian.identity import KEYS, MERIDIAN_TRUSTS
+from meridian.identity import KEYS, MERIDIAN_TRUSTS, revocation_sources
 from meridian.incident import ForwardingAuth
 from seamkit.cards import card_digest
 from seamkit.contract import Field, SeamTerms, SkillTerms, publish
 from seamkit.delegation import DelegationAuth, Grant, Guard, as_peer, inbound_chain
 from seamkit.errors import SeamError
 from seamkit.remote import connect
+from seamkit.revocation import RevocationSource, checked, checker
 from seamkit.server import GraphExecutor, a2a_app, agent_card, delegation_config
 from seamkit.tools import remote_skill_tool
 
@@ -149,8 +151,15 @@ class RiskPartner:
     peers: dict[str, tuple[str, ASGIApp]] = field(default_factory=dict)
     terms: SeamTerms = RISK_TERMS
     rescaled: bool = False  # release 2026.10: the score leaves Risk on 0-1
+    # Chapter 7: Meridian's revocation list, checked by the guard on every call and
+    # before Risk mints onward; None is the list at Meridian's URL.
+    revocations: Mapping[str, RevocationSource] | None = None
+    now: Callable[[], float] = time.time
 
     def __post_init__(self) -> None:
+        sources = (revocation_sources() if self.revocations is None
+                   else self.revocations)
+        self.check = checker(sources)
         consult = self._consult_northgate if self.assistant else None
         scale = 100.0 if self.rescaled else 1.0
         self.graph = build_risk_graph(self.checkpointer, self.lookups, consult)
@@ -161,7 +170,8 @@ class RiskPartner:
             configure=self._configure)
         self.card = risk_card(self.release, self.terms)
         inner = a2a_app(self.card, self.executor)
-        self.guard = Guard(inner, "risk", MERIDIAN_TRUSTS)
+        self.guard = Guard(inner, "risk", MERIDIAN_TRUSTS, now=self.now,
+                           revoked=self.check)
         self.app: ASGIApp = inner if self.forwards else self.guard
         self._tool: StructuredTool | None = None
 
@@ -181,8 +191,10 @@ class RiskPartner:
 
             northgate = await connect(url, http, trust=MERIDIAN_TRUST["Northgate"])
             assert northgate.trust is not None
+            # The onward act point (Chapter 7): the run's chain is re-checked first.
             http.auth = ForwardingAuth() if self.forwards else DelegationAuth(
-                "risk", KEYS["risk"], "northgate", NORTHGATE_GRANT, inbound_chain,
+                "risk", KEYS["risk"], "northgate", NORTHGATE_GRANT,
+                checked(inbound_chain, self.check, self.now),
                 northgate.card, northgate.trust.covers)
             # The argument schema comes from Northgate's published input terms.
             self._tool = remote_skill_tool(northgate, "estimate_history", "Northgate",
