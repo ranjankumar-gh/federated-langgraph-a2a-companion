@@ -8,10 +8,16 @@ tenant), and since Chapter 6 the tenant comes from the verified delegation chain
 never from the request. `verifies_chains=False` deploys Northgate as it was before: any
 valid Meridian service token from any Meridian workload is accepted, and the tenant is
 whatever insurer the request names.
+
+Northgate publishes its seam terms on its card (Chapter 4), as revisions with a date.
+Release v8 prices parts per model and so requires the vehicle's VIN; a v7 deployment
+may announce v8's terms ahead of the release. The executor enforces the terms it is
+deployed with: a request missing a required input is rejected.
 """
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from datetime import date
 from typing import Any
 
 from a2a.helpers import get_data_parts, new_data_part, new_task_from_user_message
@@ -24,10 +30,34 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from meridian.agents import PART_PRICES, estimate_repair
 from meridian.identity import MERIDIAN
 from meridian.incident import introspect
+from seamkit.contract import Field, SeamTerms, SkillTerms, publish
 from seamkit.delegation import Guard, Trust, Verified, peer_of
 from seamkit.server import a2a_app, agent_card
 
 NORTHGATE_URL = "http://northgate.example.test/"
+
+# Northgate's terms. Northgate owns them; Meridian's code only reads them off the card.
+ESTIMATE_REPAIR = SkillTerms(
+    inputs=(Field("claim_id", "string"), Field("damaged_parts", "string[]")),
+    outputs=(Field("estimate", "number", unit="claim currency"),),
+    asks=("photo_url",),  # frame damage is never estimated unseen
+    p95_seconds=4.0, cost_per_task=3.5)
+ESTIMATE_HISTORY = SkillTerms(
+    inputs=(Field("claim_id", "string", required=False),
+            Field("shop", "string", required=False)),
+    outputs=(Field("shop", "string"), Field("estimates", "object[]")),
+    p95_seconds=2.0, cost_per_task=0.5)
+NORTHGATE_V7 = SeamTerms(
+    "v7", date(2026, 6, 1),
+    {"estimate_repair": ESTIMATE_REPAIR, "estimate_history": ESTIMATE_HISTORY},
+    auth=("mtls", "delegation"), skew_seconds=30,
+    accepts=frozenset({"claim", "vehicle"}))
+# v8 prices parts per model, so it needs the VIN: one new required input.
+NORTHGATE_V8 = replace(
+    NORTHGATE_V7, revision="v8", effective=date(2026, 11, 2),
+    skills={**NORTHGATE_V7.skills, "estimate_repair": replace(
+        ESTIMATE_REPAIR, inputs=(*ESTIMATE_REPAIR.inputs, Field("vin", "string")))})
+TERMS = {"v7": NORTHGATE_V7, "v8": NORTHGATE_V8}
 
 # Another insurer on Northgate's network, with its own root issuer and keys. The private
 # halves would live with that insurer; the tests play it, so they are kept here.
@@ -94,8 +124,10 @@ def estimate_history(tenant: str, request: Mapping[str, Any]) -> dict[str, Any]:
 
 
 class NorthgateExecutor(AgentExecutor):
-    def __init__(self, verifies_chains: bool = True) -> None:
+    def __init__(self, verifies_chains: bool = True,
+                 terms: SeamTerms = NORTHGATE_V7) -> None:
         self.verifies_chains = verifies_chains
+        self.terms = terms
         self.received: list[dict[str, Any]] = []
         self.estimates: dict[str, float] = {}
 
@@ -110,7 +142,7 @@ class NorthgateExecutor(AgentExecutor):
         tenant = self._tenant(caller, request)
         self.received.append({"skill": skill, "request": request, "tenant": tenant,
                               "context_id": context.context_id, **_who(caller)})
-        if skill not in AGREEMENTS.get(tenant, set()):
+        if skill not in AGREEMENTS.get(tenant, set()) or self._lacks(skill, request):
             await updater.reject()
             return
         if skill == "estimate_history":
@@ -133,6 +165,12 @@ class NorthgateExecutor(AgentExecutor):
         await updater.add_artifact([new_data_part({"estimate": estimate})],
                                    name="repair_estimate")
         await updater.complete()
+
+    def _lacks(self, skill: str, request: Mapping[str, Any]) -> bool:
+        """A required input of the terms this release runs under is missing."""
+        terms = self.terms.skills.get(skill)
+        return terms is None or any(
+            f.required and f.name not in request for f in terms.inputs)
 
     def _tenant(self, caller: Any, request: Mapping[str, Any]) -> str:
         if isinstance(caller, Verified):
@@ -186,16 +224,30 @@ class TokenCheck:
 
 @dataclass
 class NorthgatePartner:
+    """Northgate's deployment.
+
+    `announces` puts a later revision of the terms on the card beside the one in force.
+    `publishes=False` deploys the card as it was before Chapter 4: skills and a
+    description, and no terms.
+    """
+
     release: str = "v7"
     verifies_chains: bool = True
+    announces: SeamTerms | None = None
+    publishes: bool = True
     executor: NorthgateExecutor = field(init=False)
 
     def __post_init__(self) -> None:
-        self.executor = NorthgateExecutor(self.verifies_chains)
+        terms = TERMS[self.release]
+        self.executor = NorthgateExecutor(self.verifies_chains, terms)
+        revisions = [terms, *([self.announces] if self.announces else [])]
+        needs = "; needs the vehicle's VIN" if self.release == "v8" else ""
+        repair = f"List-price estimate for a claim's damaged parts{needs}"
         self.card = agent_card(
             "Northgate repair estimates", NORTHGATE_URL, self.release,
-            {"estimate_repair": "List-price estimate for a claim's damaged parts",
-             "estimate_history": "Past estimates by the shop repairing a claim"})
+            {"estimate_repair": repair,
+             "estimate_history": "Past estimates by the shop repairing a claim"},
+            extensions=[publish(*revisions)] if self.publishes else [])
         inner = a2a_app(self.card, self.executor)
         self.guard = Guard(inner, "northgate", TRUSTS)
         self.app: ASGIApp = self.guard if self.verifies_chains else TokenCheck(inner)

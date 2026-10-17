@@ -11,7 +11,7 @@ hands it to the partner's own run as config, never as state: a chain is a creden
 and a checkpoint is no place for one.
 """
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from a2a.server.context import ServerCallContext
@@ -25,6 +25,7 @@ from a2a.server.tasks import InMemoryTaskStore, TaskUpdater
 from a2a.types import (
     AgentCapabilities,
     AgentCard,
+    AgentExtension,
     AgentInterface,
     AgentSkill,
 )
@@ -50,16 +51,19 @@ def delegation_config(call: ServerCallContext) -> dict[str, Any]:
     return {"delegation": verified.chain} if verified else {}
 
 
-def agent_card(name: str, url: str, release: str,
-               skills: Mapping[str, str]) -> AgentCard:
-    """A minimal card: one JSON-RPC interface, no streaming, one entry per skill."""
+def agent_card(name: str, url: str, release: str, skills: Mapping[str, str],
+               extensions: Sequence[AgentExtension] = ()) -> AgentCard:
+    """A minimal card: one JSON-RPC interface, no streaming, one entry per skill.
+
+    `extensions` carries what the protocol has no field for, such as seam terms.
+    """
     return AgentCard(
         name=name,
         description=f"{name} (Meridian claims federation)",
         version=release,
         supported_interfaces=[AgentInterface(
             protocol_binding="JSONRPC", protocol_version="1.0", url=url)],
-        capabilities=AgentCapabilities(streaming=False),
+        capabilities=AgentCapabilities(streaming=False, extensions=list(extensions)),
         default_input_modes=["application/json"],
         default_output_modes=["application/json"],
         skills=[AgentSkill(id=sid, name=sid, description=text, tags=["meridian"])

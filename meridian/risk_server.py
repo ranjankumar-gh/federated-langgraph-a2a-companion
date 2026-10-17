@@ -11,11 +11,15 @@ skill tool: the peer seam. `assistant` stands in for the model's tool choices. S
 Chapter 6, Risk's tool client can only mint a link under the chain Risk verified on the
 screening request; `forwards=True` deploys the incident's client instead, which sends
 on the Authorization header the screening request arrived with.
+
+Risk publishes its seam terms on its card (Chapter 4): the score is on 0-100.
+`rescaled=True` deploys release 2026.10's change, a score on 0-1, whatever the card says.
 """
 
 import asyncio
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from datetime import date
 from typing import Any, TypedDict
 
 import httpx
@@ -24,12 +28,12 @@ from langchain_core.tools import StructuredTool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
-from pydantic import BaseModel
 from starlette.types import ASGIApp
 
 from meridian.agents import screen_fraud
 from meridian.identity import KEYS, MERIDIAN_TRUSTS
 from meridian.incident import ForwardingAuth
+from seamkit.contract import Field, SeamTerms, SkillTerms, publish
 from seamkit.delegation import DelegationAuth, Grant, Guard, as_peer, inbound_chain
 from seamkit.errors import SeamError
 from seamkit.remote import connect
@@ -40,6 +44,19 @@ RISK_URL = "http://risk.meridian.test/"
 POLICE_REPORT_OVER = 10_000.0
 # What the police records service holds, by claim.
 POLICE_RECORDS = {"CLM-1002": "PR-5521"}
+
+SCREEN_FRAUD = SkillTerms(
+    inputs=(Field("claim_id", "string"), Field("amount", "number"),
+            Field("days_to_report", "integer"), Field("prior_claims", "integer")),
+    outputs=(Field("fraud_score", "number", bounds=(0.0, 100.0)),),
+    asks=("police_report",), p95_seconds=5.0)
+RISK_TERMS = SeamTerms("2026.09", date(2026, 9, 14), {"screen_fraud": SCREEN_FRAUD},
+                       auth=("mtls", "delegation"), skew_seconds=30,
+                       accepts=frozenset({"claim", "vehicle", "claim_history"}))
+# The 0-1 change, published honestly: what release 2026.10's card should have said.
+RISK_TERMS_0_1 = replace(RISK_TERMS, revision="2026.10", effective=date(2026, 10, 6),
+                         skills={"screen_fraud": replace(SCREEN_FRAUD, outputs=(
+                             Field("fraud_score", "number", bounds=(0.0, 1.0)),))})
 
 
 class RiskScreenState(TypedDict, total=False):
@@ -53,13 +70,6 @@ class RiskScreenState(TypedDict, total=False):
 # A model's tool choices, given the claim and what earlier calls returned: the next
 # call's arguments, or None to stop. Tests script it; no model key is needed.
 Assistant = Callable[[dict[str, Any], list[dict[str, Any]]], dict[str, Any] | None]
-
-
-class HistoryArgs(BaseModel):
-    """The arguments Risk wrote for Northgate's estimate_history: the card has none."""
-
-    claim_id: str | None = None
-    shop: str | None = None
 
 
 # Risk's link to Northgate: estimate_history for the claim it is screening, no further.
@@ -120,17 +130,21 @@ class RiskPartner:
     assistant: Assistant | None = None
     forwards: bool = False  # the incident's tool client
     peers: dict[str, tuple[str, ASGIApp]] = field(default_factory=dict)
+    terms: SeamTerms = RISK_TERMS
+    rescaled: bool = False  # release 2026.10: the score leaves Risk on 0-1
 
     def __post_init__(self) -> None:
         consult = self._consult_northgate if self.assistant else None
+        scale = 100.0 if self.rescaled else 1.0
         self.graph = build_risk_graph(self.checkpointer, self.lookups, consult)
         self.executor = GraphExecutor(
             self.graph, "fraud_screening",
             to_input=lambda claim: {"claim": claim},
-            to_artifact=lambda out: {"fraud_score": out["fraud_score"]},
+            to_artifact=lambda out: {"fraud_score": out["fraud_score"] / scale},
             configure=self._configure)
         self.card = agent_card("Risk fraud screening", RISK_URL, self.release,
-                               {"screen_fraud": "Fraud score 0-100 for one claim"})
+                               {"screen_fraud": "Fraud score 0-100 for one claim"},
+                               extensions=[publish(self.terms)])
         inner = a2a_app(self.card, self.executor)
         self.guard = Guard(inner, "risk", MERIDIAN_TRUSTS)
         self.app: ASGIApp = inner if self.forwards else self.guard
@@ -152,9 +166,8 @@ class RiskPartner:
             http.auth = ForwardingAuth() if self.forwards else DelegationAuth(
                 "risk", KEYS["risk"], "northgate", NORTHGATE_GRANT, inbound_chain,
                 northgate.card)
+            # The argument schema comes from Northgate's published input terms.
             self._tool = remote_skill_tool(northgate, "estimate_history", "Northgate",
-                                           HistoryArgs,
-                                           {"shop": "shop", "estimates": "estimates"},
                                            log=lambda record: None)
         return self._tool
 
