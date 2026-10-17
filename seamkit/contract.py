@@ -25,7 +25,7 @@ EXTENSION_URI = "urn:seamkit:seam-contract"
 # The field types a contract may use, and the Python type a tool argument gets for each.
 TYPES: dict[str, Any] = {"string": str, "number": float, "integer": int,
                          "boolean": bool, "string[]": list[str],
-                         "object[]": list[dict[str, Any]]}
+                         "object": dict[str, Any], "object[]": list[dict[str, Any]]}
 
 
 @dataclass(frozen=True)
@@ -196,6 +196,8 @@ def _conforms(value: Any, want: Field) -> bool:
         return isinstance(value, list) and all(isinstance(v, str) for v in value)
     if want.type == "object[]":
         return isinstance(value, list) and all(isinstance(v, dict) for v in value)
+    if want.type == "object":
+        return isinstance(value, dict)
     return isinstance(value, TYPES[want.type])
 
 

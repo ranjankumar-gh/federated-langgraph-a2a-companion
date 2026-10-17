@@ -117,7 +117,8 @@ def test_the_whole_state_send_is_refused_by_data_class() -> None:
         in found
     assert "estimate_repair would receive prior_claims, which is claim_history data" \
         in found
-    assert "estimate_repair would receive policy, which is policy data" in found
+    assert "estimate_repair would receive repair_estimate, which is estimate data" \
+        in found
 
 
 def test_an_unclassified_field_crosses_nowhere() -> None:
@@ -189,8 +190,9 @@ async def test_the_tool_schema_is_generated_from_the_partner_terms() -> None:
     tool = remote_skill_tool(conns["repair_estimate"], "estimate_history", "Northgate",
                              log=lambda record: None)
     schema = tool.args_schema.model_json_schema()  # type: ignore[union-attr]
-    assert set(schema["properties"]) == {"claim_id", "shop"}  # Northgate's inputs
-    assert schema.get("required", []) == []  # both optional in Northgate's terms
+    inputs = NORTHGATE_V7.skills["estimate_history"].inputs  # Northgate's, not ours
+    assert set(schema["properties"]) == {f.name for f in inputs}
+    assert set(schema.get("required", [])) == {f.name for f in inputs if f.required}
 
 
 async def test_a_partner_without_terms_gets_no_tool() -> None:
