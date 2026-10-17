@@ -66,12 +66,21 @@ class GraphExecutor(AgentExecutor):
         self.to_input, self.to_artifact = to_input, to_artifact
         # The partner's own log of what it was asked: one entry per execution.
         self.received: list[dict[str, Any]] = []
+        # Task ids whose execution has ended, finished or paused for an answer.
+        self.finished: list[str] = []
 
     async def execute(self, context: RequestContext, queue: EventQueue) -> None:
+        try:
+            await self._execute(context, queue)
+        finally:  # finished, failed, or paused for an answer
+            self.finished.append(context.task_id or "")
+
+    async def _execute(self, context: RequestContext, queue: EventQueue) -> None:
         assert context.message and context.task_id and context.context_id
         if context.current_task is None:
             await queue.enqueue_event(new_task_from_user_message(context.message))
         updater = TaskUpdater(queue, context.task_id, context.context_id)
+        await updater.start_work()
         # The caller's contextId is our thread_id. We minted it; the caller records it.
         config: RunnableConfig = {"configurable": {"thread_id": context.context_id}}
         data = get_data_parts(context.message.parts)[0]
@@ -80,6 +89,7 @@ class GraphExecutor(AgentExecutor):
         headers = context.call_context.state.get("headers", {})
         self.received.append({"context_id": context.context_id, "data": data,
                               "task_id": context.task_id, "resumed": bool(paused),
+                              "message_id": context.message.message_id,
                               "credential": headers.get("authorization", "")})
         try:
             out = await self.graph.ainvoke(run, config)
