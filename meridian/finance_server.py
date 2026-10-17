@@ -7,12 +7,14 @@ from dataclasses import dataclass, field
 from datetime import date
 from typing import Any, TypedDict
 
+from a2a.types import AgentCard
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from starlette.types import ASGIApp
 
 from meridian.agents import pay
 from meridian.identity import MERIDIAN_TRUSTS
+from seamkit.cards import card_digest
 from seamkit.contract import Field, SeamTerms, SkillTerms, publish
 from seamkit.delegation import Guard
 from seamkit.server import GraphExecutor, a2a_app, agent_card
@@ -38,6 +40,17 @@ def make_payment(state: PaymentState) -> PaymentState:
     return {"payment_ref": pay(state["claim"])}
 
 
+def finance_card(release: str) -> AgentCard:
+    """Finance's card for one release, as Finance's pipeline builds and publishes it."""
+    return agent_card("Finance payments", FINANCE_URL, release,
+                      {"pay_claim": "Pay a claim against its estimate"},
+                      extensions=[publish(FINANCE_TERMS)])
+
+
+# Finance's pipeline publishes each release's card digest with the release.
+PUBLISHED_DIGESTS = frozenset({card_digest(finance_card("2026.10"))})
+
+
 @dataclass
 class FinancePartner:
     release: str = "2026.10"
@@ -53,9 +66,7 @@ class FinancePartner:
             self.graph, "payments",
             to_input=lambda claim: {"claim": claim},
             to_artifact=lambda out: {"payment_ref": out["payment_ref"]})
-        self.card = agent_card("Finance payments", FINANCE_URL, self.release,
-                               {"pay_claim": "Pay a claim against its estimate"},
-                               extensions=[publish(FINANCE_TERMS)])
+        self.card = finance_card(self.release)
         inner = a2a_app(self.card, self.executor)
         self.guard = Guard(inner, "finance", MERIDIAN_TRUSTS)
         self.app: ASGIApp = self.guard
