@@ -42,3 +42,7 @@ class PartnerRejected(SeamError):
 
 class MalformedAnswer(SeamError):
     """The task completed, but its artifact lacks a field the seam maps into state."""
+
+
+class StaleLedgerWrite(SeamError):
+    """A ledger write was computed from an entry another writer has since replaced."""

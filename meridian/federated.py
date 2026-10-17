@@ -50,6 +50,11 @@ OWNERS_A2A = {"claims_intake": "Claims", **{s.name: s.owner for s in SEAMS.value
 WORKLOAD_TOKENS = {"Risk": "claims-workload-risk", "Northgate": "claims-workload-ng",
                    "Finance": "claims-workload-fin"}
 
+# What a ledger entry records as the authority presented: the credential's name, never
+# its value. Chapter 6 replaces it with the delegation chain's id.
+AUTHORITY_PRESENTED = {owner: f"workload-token/{owner.lower()}"
+                       for owner in WORKLOAD_TOKENS}
+
 
 @dataclass
 class A2APartners:
@@ -86,16 +91,19 @@ async def connect_partners(
 
 def a2a_workers(connections: Mapping[str, PartnerConnection],
                 log: Callable[[CrossingRecord], None] = log_crossing,
+                seams: Mapping[str, SeamSpec] = SEAMS,
                 ) -> dict[str, RemoteAgentNode]:
-    return {seam: RemoteAgentNode(SEAMS[seam], connections[seam], log)
-            for seam in SEAMS}
+    return {name: RemoteAgentNode(spec, connections[name], log,
+                                  AUTHORITY_PRESENTED[spec.owner])
+            for name, spec in seams.items()}
 
 
 def build_a2a_graph(connections: Mapping[str, PartnerConnection],
                     checkpointer: BaseCheckpointSaver[Any] | None = None,
                     log: Callable[[CrossingRecord], None] = log_crossing,
+                    seams: Mapping[str, SeamSpec] = SEAMS,
                     ) -> ClaimGraph:
-    return build_graph(a2a_workers(connections, log), checkpointer)
+    return build_graph(a2a_workers(connections, log, seams), checkpointer)
 
 
 __all__ = ["OWNERS_A2A", "SEAMS", "A2APartners", "CrossingRecord", "build_a2a_graph",

@@ -1,14 +1,19 @@
 """Test plumbing for the A2A wire: in-process transports and a partner outage."""
 
-from dataclasses import dataclass, field
+import asyncio
+from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
+from typing import Any
 
 import httpx
 from langchain_core.runnables import RunnableConfig
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from starlette.types import ASGIApp
 
-from meridian.federated import A2APartners, build_a2a_graph, connect_partners
+from meridian.federated import SEAMS, A2APartners, build_a2a_graph, connect_partners
 from meridian.inprocess import ClaimGraph
-from seamkit.remote import CrossingRecord, PartnerConnection
+from meridian.risk_server import RiskPartner
+from seamkit.remote import CrossingRecord, PartnerConnection, SeamSpec
 
 
 def thread(tid: str) -> RunnableConfig:
@@ -39,8 +44,26 @@ class Federation:
     partners: A2APartners = field(default_factory=A2APartners)
     records: list[CrossingRecord] = field(default_factory=list)
     connections: dict[str, PartnerConnection] = field(default_factory=dict)
+    seams: Mapping[str, SeamSpec] = field(default_factory=lambda: SEAMS)
 
-    async def graph(self, http: dict[str, httpx.AsyncClient] | None = None
+    async def graph(self, http: dict[str, httpx.AsyncClient] | None = None,
+                    checkpointer: BaseCheckpointSaver[Any] | None = None,
                     ) -> ClaimGraph:
         self.connections = await connect_partners(self.partners.apps(), http)
-        return build_a2a_graph(self.connections, log=self.records.append)
+        return build_a2a_graph(self.connections, checkpointer,
+                               log=self.records.append, seams=self.seams)
+
+
+def slow_risk() -> RiskPartner:
+    """Risk's 2026.12 release: a records lookup that answers when the test says so."""
+    return RiskPartner(release="2026.12", lookups=asyncio.Event())
+
+
+# Chapter 9's incident: the screening seam returns as soon as Risk has the task.
+RETURNS_EARLY = {**SEAMS, "fraud_screening": replace(SEAMS["fraud_screening"],
+                                                     return_immediately=True)}
+
+
+def new_tasks(risk: RiskPartner) -> list[dict[str, Any]]:
+    """Risk's own log of tasks it was asked to start, as opposed to answers it got."""
+    return [r for r in risk.executor.received if not r["resumed"]]
