@@ -7,6 +7,10 @@ sends one A2A task to a partner's server.
 Since Chapter 4, SEAMS is derived from the expectations files in meridian/expectations/,
 and connecting to a partner checks its published terms against them.
 
+Since Chapter 5, every partner's card is decided by Meridian's card trust policy
+(meridian/trust.py) before its contract is checked, and the decision is what the
+delegation hook asks before authority goes to that card.
+
 Every partner connection carries a DelegationAuth: each call mints a link under the
 run's chain, scoped by the seam's grant, and sends the chain. The chain's root comes
 from Meridian's issuer, exchanged from the adjuster's session the run carries.
@@ -26,10 +30,12 @@ from meridian.finance_server import FINANCE_URL, FinancePartner
 from meridian.identity import CLAIMS_ISSUER, KEYS, MeridianIssuer
 from meridian.inprocess import ClaimGraph, build_graph
 from meridian.risk_server import RISK_URL, RiskPartner
+from meridian.trust import MERIDIAN_TRUST
 from northgate.server import NORTHGATE_URL, NorthgatePartner
 from seamkit.contract import Expectations, load_expectations, seam_spec
 from seamkit.delegation import DelegationAuth, Grant, as_peer, chain_id
 from seamkit.inventory import SeamInventory
+from seamkit.trust import PartnerTrust
 from seamkit.remote import (
     CrossingRecord,
     PartnerConnection,
@@ -96,22 +102,43 @@ async def connect_partners(
         apps: Mapping[str, tuple[str, ASGIApp]],
         http: Mapping[str, httpx.AsyncClient] | None = None,
         issuer: MeridianIssuer = CLAIMS_ISSUER,
+        trust: Mapping[str, PartnerTrust] = MERIDIAN_TRUST,
 ) -> dict[str, PartnerConnection]:
-    """Fetch each partner's card, check its terms, build a client, and send a chain.
+    """Fetch each card, decide whether to trust it, check its terms, and send a chain.
 
-    `http` overrides a transport. A seam whose terms are breached still connects; its
-    node refuses to send. Claims never sends a credential of its own: each call mints a
-    link for that seam under the root the issuer exchanged for this run.
+    `http` overrides a transport. A seam whose card is untrusted, or whose terms are
+    breached, still connects; its node refuses to send. The policy is looked up by the
+    owner Claims' expectations name, never by anything the card says. Claims never
+    sends a credential of its own: each call mints a link for that seam under the root
+    the issuer exchanged for this run, and only to a card the policy trusts.
     """
     out: dict[str, PartnerConnection] = {}
     for seam, (url, app) in apps.items():
         client = (http or {}).get(seam) or in_process_http(url, app, "claims")
+        owner = EXPECTATIONS[seam].owner
         out[seam] = conn = await connect(url, client, EXPECTATIONS[seam],
-                                         MERIDIAN_POLICY)
-        client.auth = DelegationAuth("claims", KEYS["claims"],
-                                     SEAMS[seam].owner.lower(), GRANTS[seam],
-                                     issuer.run_chain, conn.card)
+                                         MERIDIAN_POLICY, trust=trust[owner])
+        assert conn.trust is not None
+        client.auth = DelegationAuth("claims", KEYS["claims"], owner.lower(),
+                                     GRANTS[seam], issuer.run_chain, conn.card,
+                                     conn.trust.covers)
     return out
+
+
+def with_trust(inventory: SeamInventory,
+               connections: Mapping[str, PartnerConnection]) -> SeamInventory:
+    """Put each seam's card decision first in its authority answer, never by hand."""
+    for entry in inventory.entries:
+        decision = (conn := connections.get(entry.callee)) and conn.trust
+        if not decision:
+            continue
+        answer = (f"card trusted by {decision.pinned_by}" if decision.trusted
+                  else f"card refused: {decision.refused}")
+        if decision.inflated:
+            answer += f" (unapproved: {', '.join(decision.inflated)})"
+        held = entry.answers.get("authority")
+        entry.answers["authority"] = answer + (f"; {held}" if held else "")
+    return inventory
 
 
 def with_authority(inventory: SeamInventory,
@@ -165,7 +192,8 @@ def build_a2a_graph(connections: Mapping[str, PartnerConnection],
     return build_graph(a2a_workers(connections, log, seams), checkpointer)
 
 
-__all__ = ["EXPECTATIONS", "GRANTS", "with_authority", "with_contract", "OWNERS_A2A",
+__all__ = ["EXPECTATIONS", "GRANTS", "with_authority", "with_contract", "with_trust",
+           "OWNERS_A2A",
            "SEAMS", "A2APartners",
            "CrossingRecord", "build_a2a_graph",
            "connect_partners", "in_process_http"]

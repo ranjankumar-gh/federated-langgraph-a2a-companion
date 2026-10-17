@@ -39,7 +39,6 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 from langchain_core.runnables import ensure_config
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from seamkit.cards import card_digest
 from seamkit.errors import DelegationRefused
 
 HEADER = "a2a-delegation"  # the whole chain, encoded; never logged, never checkpointed
@@ -158,17 +157,9 @@ def mint(chain: Chain, key: Ed25519PrivateKey, issuer: str, audience: str,
 
 # Outbound: the minting middleware -----------------------------------------------------
 
+# Which cards may receive authority at all: the card trust policy decides (Chapter 5),
+# usually TrustDecision.covers for the card the seam connected to.
 TrustHook = Callable[[AgentCard], bool]
-
-
-def pinned_at_connect(card: AgentCard) -> TrustHook:
-    """Placeholder trust hook: authority goes only to the card seen at connect time.
-
-    Which cards to trust at all is the card trust policy's decision; this hook only
-    gives that policy one place to plug in.
-    """
-    pinned = card_digest(card)
-    return lambda current: card_digest(current) == pinned
 
 
 def run_value(key: str) -> Any:
@@ -201,10 +192,10 @@ class DelegationAuth(httpx.Auth):
 
     def __init__(self, owner: str, key: Ed25519PrivateKey, audience: str, grant: Grant,
                  parent: Callable[[], Chain], card: AgentCard,
-                 trusted: TrustHook | None = None) -> None:
+                 trusted: TrustHook) -> None:
         self.owner, self.key, self.audience, self.grant = owner, key, audience, grant
         self.parent, self.card = parent, card
-        self.trusted = trusted or pinned_at_connect(card)
+        self.trusted = trusted  # no default: no policy, no authority
 
     def auth_flow(self, request: httpx.Request,
                   ) -> Generator[httpx.Request, httpx.Response, None]:

@@ -31,6 +31,7 @@ from meridian.identity import (
 from meridian.incident import connect_with_tokens, tokened_http
 from meridian.risk_server import NORTHGATE_GRANT, RiskPartner
 from meridian.samples import clean_claim, suspect_claim
+from meridian.trust import NORTHGATE as NORTHGATE_TRUST
 from northgate.server import (
     INSURER_B,
     INSURER_B_KEYS,
@@ -231,10 +232,11 @@ async def test_each_insurer_sees_only_its_own_history() -> None:
                      frozenset({"estimate_history"}), frozenset({"claim_id"}), 1,
                      NOW + 600), INSURER_B_KEYS[INSURER_B.root])
     http = in_process_http(NORTHGATE_URL, partners.northgate.app, "insurer-b")
-    conn = await connect(NORTHGATE_URL, http)
+    conn = await connect(NORTHGATE_URL, http, trust=NORTHGATE_TRUST)
+    assert conn.trust is not None
     http.auth = DelegationAuth("insurer-b", INSURER_B_KEYS["insurer-b"], "northgate",
                                Grant(root.skills, root.fields, 0), lambda: (root,),
-                               conn.card)
+                               conn.card, conn.trust.covers)
     seam = SeamSpec("history", "Northgate", "estimate_history", ("claim_id",),
                     {"estimates": "estimates"})
     out = await RemoteAgentNode(seam, conn, log=lambda r: None).call_once(
@@ -246,9 +248,10 @@ async def test_each_insurer_sees_only_its_own_history() -> None:
 async def test_a_meridian_chain_cannot_name_another_insurer() -> None:
     partners = A2APartners()
     http = in_process_http(NORTHGATE_URL, partners.northgate.app, "risk")
-    conn = await connect(NORTHGATE_URL, http)
+    conn = await connect(NORTHGATE_URL, http, trust=NORTHGATE_TRUST)
+    assert conn.trust is not None
     http.auth = DelegationAuth("risk", KEYS["risk"], "northgate", NORTHGATE_GRANT,
-                               chain_to_risk, conn.card)
+                               chain_to_risk, conn.card, conn.trust.covers)
     seam = SeamSpec("history", "Northgate", "estimate_history",
                     ("claim_id", "insurer"), {"estimates": "estimates"})
     node = RemoteAgentNode(seam, conn, log=lambda r: None)
