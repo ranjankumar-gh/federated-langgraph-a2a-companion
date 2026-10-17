@@ -15,6 +15,10 @@ workload tokens that say who is calling and nothing about on whose behalf, a Nor
 that accepts any valid Meridian service token from any Meridian workload, and a Risk
 tool client that forwards the Authorization header of the request that started its run.
 The delegation chain (seamkit.delegation) is the fix.
+
+Chapter 7's incident is CachingIssuer below: an adjuster suspended mid-task whose
+authority keeps acting at every owner until her chains expire. Revocation
+(seamkit.revocation, meridian.resume) is the fix.
 """
 
 from collections.abc import Generator, Mapping
@@ -26,8 +30,10 @@ from a2a.helpers import get_data_parts, new_data_message
 from a2a.types import Role, SendMessageRequest, Task, TaskState
 from langgraph.types import interrupt
 
+from meridian.identity import MeridianIssuer
 from seamkit.delegation import as_peer, run_value
 from seamkit.remote import PartnerConnection, RemoteAgentNode, connect, question_of
+from seamkit.revocation import RevocationList
 
 RISK_FIELDS = ("claim_id", "amount", "days_to_report", "prior_claims")
 
@@ -105,6 +111,19 @@ async def connect_with_tokens(
         token = WORKLOAD_TOKENS[OWNER_OF_SEAM[seam]]
         out[seam] = await connect(url, tokened_http(url, app, token, "claims"))
     return out
+
+
+class CachingIssuer(MeridianIssuer):
+    """Chapter 7's incident: Chapter 6's issuer, where suspending a person ends her
+    session and nothing else. The root already cached for that session keeps being
+    handed to Claims' runs until a minute before it expires, and no list says she is
+    gone, so every partner keeps accepting her chains until they expire."""
+
+    def revoke(self, subject: str, at: float) -> RevocationList:
+        for session, (who, _) in list(self.sessions.items()):
+            if who == subject:
+                del self.sessions[session]  # the identity provider refuses her now
+        return self.publish(at)  # and the list names nobody
 
 
 class ForwardingAuth(httpx.Auth):

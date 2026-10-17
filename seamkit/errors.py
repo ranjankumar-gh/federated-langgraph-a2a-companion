@@ -75,3 +75,12 @@ class DelegationRefused(SeamError):
     and inside a partner's guard when an inbound chain fails a check. The guard answers
     the caller with an authorization error, which the caller sees as PartnerRejected.
     """
+
+
+class DelegationRevoked(DelegationRefused):
+    """The chain a task holds was revoked: the task ends, and nothing renews it.
+
+    Raised by Claims' resume gate when the chain a task was sent under is on the
+    issuer's list (after it cancels the task), by a partner's guard for any call but
+    the task's own cancel, and before a link is minted under a revoked chain.
+    """
