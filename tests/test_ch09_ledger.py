@@ -18,7 +18,15 @@ from seamkit.cards import card_digest
 from seamkit.errors import PartnerUnavailable, StaleLedgerWrite, TaskUnfinished
 from seamkit.ledger import LedgerEntry, follow_on, intended, merge_ledger, observe
 from seamkit.remote import RemoteAgentNode
-from tests.wire import RETURNS_EARLY, Federation, Outage, new_tasks, slow_risk, thread
+from tests.wire import (
+    RETURNS_EARLY,
+    Federation,
+    Outage,
+    as_run,
+    new_tasks,
+    slow_risk,
+    thread,
+)
 
 pytestmark = pytest.mark.anyio
 
@@ -31,7 +39,7 @@ def task(state: int, task_id: str = "t-1", context_id: str = "c-1") -> Task:
 
 
 def entry(**changes: Any) -> LedgerEntry:
-    base = intended(SCREENING, "screen_fraud", "sha256:x", "workload-token/risk",
+    base = intended(SCREENING, "screen_fraud", "sha256:x", "chain:0123456789abcdef",
                     "2026.12")
     return {**base, **changes}  # type: ignore[typeddict-item]
 
@@ -109,7 +117,8 @@ async def test_the_key_is_sent_as_the_message_id_and_logged() -> None:
     sends = [r for r in fed.records if r.seam == SCREENING and r.call == "send"]
     assert [r.idempotency_key for r in sends] == [key]
     assert screening["card_digest"] == card_digest(fed.connections[SCREENING].card)
-    assert screening["authority"] == "workload-token/risk"  # a name, not the token
+    # The chain the task was sent under, by id: a name, never the chain itself.
+    assert screening["authority"] == fed.partners.risk.executor.received[0]["chain"]
 
 
 # A restart, and a partner that forgets -----------------------------------------------
@@ -134,7 +143,7 @@ async def test_when_northgate_forgets_the_ledger_is_the_only_record() -> None:
     estimate = out["ledger"]["repair_estimate"]
     fed.partners.northgate = NorthgatePartner()  # restarted; its task store was memory
     northgate = (await connect_partners(fed.partners.apps()))["repair_estimate"]
-    with pytest.raises(TaskNotFoundError):
+    with as_run(thread("n2")), pytest.raises(TaskNotFoundError):
         await northgate.client.get_task(GetTaskRequest(id=estimate["task_id"]))
     assert estimate["state"] == "completed" and estimate["partner_release"] == "v7"
     assert estimate["wrote"] == ["repair_estimate"] and estimate["seen_at"]
@@ -212,7 +221,8 @@ async def test_an_amended_claim_is_a_new_task_in_the_same_context() -> None:
     node = RemoteAgentNode(fed.seams[SCREENING], fed.connections[SCREENING])
     amended: ClaimState = {**clean_claim(), "amount": 3_400.0,
                            "ledger": {SCREENING: follow_on(first)}}
-    update = await node(amended)
+    with as_run(thread("c2")):  # a direct call, outside a graph, under a session
+        update = await node(amended)
     second = update["ledger"][SCREENING]
     assert second["context_id"] == first["context_id"]
     assert second["task_id"] != first["task_id"]

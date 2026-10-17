@@ -2,8 +2,15 @@
 
 The wire is the same one Risk's LangGraph executor speaks. Nothing in a caller's
 RemoteAgentNode can tell which runtime is behind a card, which is the point.
+
+Northgate serves more than one insurer. Its estimate history is kept per insurer (per
+tenant), and since Chapter 6 the tenant comes from the verified delegation chain's root,
+never from the request. `verifies_chains=False` deploys Northgate as it was before: any
+valid Meridian service token from any Meridian workload is accepted, and the tenant is
+whatever insurer the request names.
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -11,23 +18,84 @@ from a2a.helpers import get_data_parts, new_data_part, new_task_from_user_messag
 from a2a.server.agent_execution import AgentExecutor, RequestContext
 from a2a.server.events import EventQueue
 from a2a.server.tasks import TaskUpdater
-from starlette.applications import Starlette
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from meridian.agents import PART_PRICES, estimate_repair
+from meridian.identity import MERIDIAN
+from meridian.incident import introspect
+from seamkit.delegation import Guard, Trust, Verified, peer_of
 from seamkit.server import a2a_app, agent_card
 
 NORTHGATE_URL = "http://northgate.example.test/"
 
-# Past estimates per part across the network, the data behind estimate_history.
-HISTORY: dict[str, list[float]] = {
-    "bumper": [1_150.0, 1_200.0, 1_240.0],
-    "door": [1_700.0, 1_800.0, 1_950.0],
-    "frame": [6_100.0, 6_500.0, 7_200.0],
+# Another insurer on Northgate's network, with its own root issuer and keys. The private
+# halves would live with that insurer; the tests play it, so they are kept here.
+INSURER_B_ISSUER = "insurer-b-idp"
+INSURER_B_KEYS = {owner: Ed25519PrivateKey.generate()
+                  for owner in (INSURER_B_ISSUER, "insurer-b")}
+INSURER_B = Trust("insurer-b", INSURER_B_ISSUER,
+                  {o: k.public_key() for o, k in INSURER_B_KEYS.items()})
+
+# The issuers Northgate pinned out of band, one per insurer it serves.
+TRUSTS: Mapping[str, Trust] = {MERIDIAN.root: MERIDIAN, INSURER_B.root: INSURER_B}
+
+# The skills each insurer's agreement covers. A chain says what the insurer authorised;
+# the agreement says what Northgate will do for that insurer at all.
+AGREEMENTS = {"meridian": {"estimate_repair", "estimate_history"},
+              "insurer-b": {"estimate_repair", "estimate_history"}}
+
+# Repairs booked on Northgate's network: which shop has the car, and which parts.
+BOOKINGS: dict[str, dict[str, tuple[str, list[str]]]] = {
+    "meridian": {"CLM-1001": ("SHOP-3", ["bumper", "door"]),
+                 "CLM-1002": ("SHOP-7", ["frame", "door"])},
+    "insurer-b": {"B-2201": ("SHOP-7", ["frame"])},
+}
+
+# Every estimate a shop on the network has written this quarter, per insurer:
+# (shop, claim, part, amount).
+ESTIMATES: dict[str, list[tuple[str, str, str, float]]] = {
+    "meridian": [
+        ("SHOP-7", "CLM-0871", "frame", 6_100.0),
+        ("SHOP-7", "CLM-0871", "door", 1_700.0),
+        ("SHOP-7", "CLM-0912", "frame", 6_500.0),
+        ("SHOP-7", "CLM-0931", "hood", 900.0),
+        ("SHOP-7", "CLM-0958", "bumper", 1_150.0),
+        ("SHOP-7", "CLM-0966", "wing", 750.0),
+        ("SHOP-7", "CLM-0990", "door", 1_800.0),
+        ("SHOP-7", "CLM-0994", "frame", 7_200.0),
+        ("SHOP-3", "CLM-0902", "bumper", 1_200.0),
+        ("SHOP-3", "CLM-0950", "door", 1_950.0),
+    ],
+    "insurer-b": [
+        ("SHOP-7", "B-2107", "frame", 6_900.0),
+        ("SHOP-7", "B-2150", "door", 1_650.0),
+        ("SHOP-7", "B-2188", "bumper", 1_300.0),
+    ],
 }
 
 
+def estimate_history(tenant: str, request: Mapping[str, Any]) -> dict[str, Any]:
+    """A shop's past estimates, inside one insurer's data.
+
+    With a claim id, the history of the shop repairing that claim, for that claim's
+    parts only. With a shop id, the shop's whole book for the quarter: every estimate,
+    every part, every claim, which Northgate's own network analytics use.
+    """
+    book = ESTIMATES.get(tenant, [])
+    if "shop" in request:
+        shop = str(request["shop"])
+        rows = [{"claim_id": c, "part": p, "amount": a}
+                for s, c, p, a in book if s == shop]
+        return {"shop": shop, "estimates": rows}
+    shop, parts = BOOKINGS.get(tenant, {}).get(str(request.get("claim_id")), ("", []))
+    rows = [{"part": p, "amount": a} for s, _, p, a in book if s == shop and p in parts]
+    return {"shop": shop, "estimates": rows}
+
+
 class NorthgateExecutor(AgentExecutor):
-    def __init__(self) -> None:
+    def __init__(self, verifies_chains: bool = True) -> None:
+        self.verifies_chains = verifies_chains
         self.received: list[dict[str, Any]] = []
         self.estimates: dict[str, float] = {}
 
@@ -38,18 +106,20 @@ class NorthgateExecutor(AgentExecutor):
         updater = TaskUpdater(queue, context.task_id, context.context_id)
         request = get_data_parts(context.message.parts)[0]
         skill = str(context.message.metadata["skill"])
-        self.received.append({"skill": skill, "request": request,
-                              "context_id": context.context_id})
+        caller = context.call_context.state.get("auth")
+        tenant = self._tenant(caller, request)
+        self.received.append({"skill": skill, "request": request, "tenant": tenant,
+                              "context_id": context.context_id, **_who(caller)})
+        if skill not in AGREEMENTS.get(tenant, set()):
+            await updater.reject()
+            return
         if skill == "estimate_history":
-            parts = [p for p in request["parts"] if p in HISTORY]
-            history = {p: {"count": len(HISTORY[p]),
-                           "mean": sum(HISTORY[p]) / len(HISTORY[p])} for p in parts}
-            await updater.add_artifact([new_data_part({"history": history})],
-                                       name="estimate_history")
+            await updater.add_artifact(
+                [new_data_part(estimate_history(tenant, request))],
+                name="estimate_history")
             await updater.complete()
             return
-        if skill != "estimate_repair" or not set(request["damaged_parts"]) <= set(
-                PART_PRICES):
+        if not set(request["damaged_parts"]) <= set(PART_PRICES):
             await updater.reject()
             return
         if "frame" in request["damaged_parts"] and "photo_url" not in request:
@@ -64,19 +134,69 @@ class NorthgateExecutor(AgentExecutor):
                                    name="repair_estimate")
         await updater.complete()
 
+    def _tenant(self, caller: Any, request: Mapping[str, Any]) -> str:
+        if isinstance(caller, Verified):
+            return caller.tenant  # from the pinned root, never from the message
+        # Before Chapter 6: an insurer named in the request wins, for brokers who act
+        # for several; otherwise the insurer behind the service token.
+        return str(request.get("insurer") or "meridian")
+
     async def cancel(self, context: RequestContext, queue: EventQueue) -> None:
         assert context.task_id and context.context_id
         await TaskUpdater(queue, context.task_id, context.context_id).cancel()
 
 
+def _who(caller: Any) -> dict[str, Any]:
+    if isinstance(caller, Verified):
+        return {"caller": caller.path[-1], "chain": caller.chain_id,
+                "subject": caller.subject, "path": caller.path}
+    if isinstance(caller, LegacyCaller):
+        return {"caller": caller.owner, "chain": "", "subject": "", "path": ()}
+    return {"caller": "", "chain": "", "subject": "", "path": ()}
+
+
+@dataclass(frozen=True)
+class LegacyCaller:
+    owner: str  # the owner of the service token presented
+    workload: str  # the Meridian workload that presented it
+
+
+MERIDIAN_WORKLOADS = {"claims", "risk", "finance"}
+
+
+@dataclass
+class TokenCheck:
+    """Northgate before Chapter 6: mTLS says Meridian workload, the bearer is valid."""
+
+    app: ASGIApp
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or scope["method"] != "POST":
+            await self.app(scope, receive, send)
+            return
+        headers = dict(scope["headers"])
+        token = headers.get(b"authorization", b"").decode().removeprefix("Bearer ")
+        owner, workload = introspect(token), peer_of(scope)
+        if not owner or workload not in MERIDIAN_WORKLOADS:
+            await send({"type": "http.response.start", "status": 401, "headers": []})
+            await send({"type": "http.response.body", "body": b""})
+            return
+        await self.app({**scope, "auth": LegacyCaller(owner, workload)}, receive, send)
+
+
 @dataclass
 class NorthgatePartner:
     release: str = "v7"
-    executor: NorthgateExecutor = field(default_factory=NorthgateExecutor)
+    verifies_chains: bool = True
+    executor: NorthgateExecutor = field(init=False)
 
     def __post_init__(self) -> None:
+        self.executor = NorthgateExecutor(self.verifies_chains)
         self.card = agent_card(
             "Northgate repair estimates", NORTHGATE_URL, self.release,
             {"estimate_repair": "List-price estimate for a claim's damaged parts",
-             "estimate_history": "Past estimates across the network for given parts"})
-        self.app: Starlette = a2a_app(self.card, self.executor)
+             "estimate_history": "Past estimates by the shop repairing a claim"})
+        inner = a2a_app(self.card, self.executor)
+        self.guard = Guard(inner, "northgate", TRUSTS)
+        self.app: ASGIApp = self.guard if self.verifies_chains else TokenCheck(inner)
+

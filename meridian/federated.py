@@ -3,6 +3,10 @@
 build_graph and claims_intake are Chapter 1's, unchanged except for the removed
 fraud_score default. Only the workers mapping differs: each worker is now a node that
 sends one A2A task to a partner's server.
+
+Every partner connection carries a DelegationAuth: each call mints a link under the
+run's chain, scoped by the seam's grant, and sends the chain. The chain's root comes
+from Meridian's issuer, exchanged from the adjuster's session the run carries.
 """
 
 from collections.abc import Callable, Mapping
@@ -14,9 +18,11 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from starlette.types import ASGIApp
 
 from meridian.finance_server import FINANCE_URL, FinancePartner
+from meridian.identity import CLAIMS_ISSUER, KEYS, MeridianIssuer
 from meridian.inprocess import ClaimGraph, build_graph
 from meridian.risk_server import RISK_URL, RiskPartner
 from northgate.server import NORTHGATE_URL, NorthgatePartner
+from seamkit.delegation import DelegationAuth, Grant, as_peer, chain_id
 from seamkit.remote import (
     CrossingRecord,
     PartnerConnection,
@@ -45,15 +51,18 @@ SEAMS: dict[str, SeamSpec] = {
 # The owner map the seam inventory reads, derived from the seams rather than retyped.
 OWNERS_A2A = {"claims_intake": "Claims", **{s.name: s.owner for s in SEAMS.values()}}
 
-# A per-partner workload token: it says the caller is the Claims service and authorises
-# nothing on anyone's behalf. Chapter 6 replaces it with a delegation.
-WORKLOAD_TOKENS = {"Risk": "claims-workload-risk", "Northgate": "claims-workload-ng",
-                   "Finance": "claims-workload-fin"}
-
-# What a ledger entry records as the authority presented: the credential's name, never
-# its value. Chapter 6 replaces it with the delegation chain's id.
-AUTHORITY_PRESENTED = {owner: f"workload-token/{owner.lower()}"
-                       for owner in WORKLOAD_TOKENS}
+# What each seam's link grants: the seam's own skill and the fields it sends, plus what
+# the partner may pass on, and how many hops below it. Risk may ask Northgate for the
+# estimate history of the claim it is screening, once; nobody else may delegate.
+GRANTS: dict[str, Grant] = {
+    "fraud_screening": Grant(
+        frozenset({"screen_fraud", "estimate_history"}),
+        frozenset(SEAMS["fraud_screening"].sends) | {"police_report"}, hops=1),
+    "repair_estimate": Grant(frozenset({"estimate_repair"}),
+                             frozenset(SEAMS["repair_estimate"].sends), hops=0),
+    "payments": Grant(frozenset({"pay_claim"}),
+                      frozenset(SEAMS["payments"].sends), hops=0),
+}
 
 
 @dataclass
@@ -64,37 +73,54 @@ class A2APartners:
     northgate: NorthgatePartner = field(default_factory=NorthgatePartner)
     finance: FinancePartner = field(default_factory=FinancePartner)
 
+    def __post_init__(self) -> None:
+        self.risk.peers["northgate"] = (NORTHGATE_URL, self.northgate.app)
+
     def apps(self) -> dict[str, tuple[str, ASGIApp]]:
         return {"fraud_screening": (RISK_URL, self.risk.app),
                 "repair_estimate": (NORTHGATE_URL, self.northgate.app),
                 "payments": (FINANCE_URL, self.finance.app)}
 
 
-def in_process_http(url: str, app: ASGIApp, token: str) -> httpx.AsyncClient:
-    """The real SDK client over an ASGI transport: the full wire, no sockets."""
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=url,
-                             headers={"Authorization": f"Bearer {token}"})
+def in_process_http(url: str, app: ASGIApp, workload: str) -> httpx.AsyncClient:
+    """The real SDK client over an ASGI transport: the full wire, no sockets.
+
+    `workload` is the identity an mTLS terminator would pass the partner's server.
+    """
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=as_peer(app, workload)),
+                             base_url=url)
 
 
 async def connect_partners(
         apps: Mapping[str, tuple[str, ASGIApp]],
         http: Mapping[str, httpx.AsyncClient] | None = None,
+        issuer: MeridianIssuer = CLAIMS_ISSUER,
 ) -> dict[str, PartnerConnection]:
-    """Fetch each partner's card and build a client. `http` overrides a transport."""
+    """Fetch each partner's card, build a client, and make every call carry a chain.
+
+    `http` overrides a transport. Claims never sends a credential of its own: each call
+    mints a link for that seam under the root the issuer exchanged for this run.
+    """
     out: dict[str, PartnerConnection] = {}
     for seam, (url, app) in apps.items():
-        token = WORKLOAD_TOKENS[SEAMS[seam].owner]
-        client = (http or {}).get(seam) or in_process_http(url, app, token)
-        out[seam] = await connect(url, client)
+        client = (http or {}).get(seam) or in_process_http(url, app, "claims")
+        out[seam] = conn = await connect(url, client)
+        client.auth = DelegationAuth("claims", KEYS["claims"],
+                                     SEAMS[seam].owner.lower(), GRANTS[seam],
+                                     issuer.run_chain, conn.card)
     return out
+
+
+def run_chain_id(issuer: MeridianIssuer = CLAIMS_ISSUER) -> str:
+    """What a ledger entry records as its authority: the run's chain, by id."""
+    return chain_id(issuer.run_chain())
 
 
 def a2a_workers(connections: Mapping[str, PartnerConnection],
                 log: Callable[[CrossingRecord], None] = log_crossing,
                 seams: Mapping[str, SeamSpec] = SEAMS,
                 ) -> dict[str, RemoteAgentNode]:
-    return {name: RemoteAgentNode(spec, connections[name], log,
-                                  AUTHORITY_PRESENTED[spec.owner])
+    return {name: RemoteAgentNode(spec, connections[name], log, run_chain_id)
             for name, spec in seams.items()}
 
 
@@ -106,5 +132,6 @@ def build_a2a_graph(connections: Mapping[str, PartnerConnection],
     return build_graph(a2a_workers(connections, log, seams), checkpointer)
 
 
-__all__ = ["OWNERS_A2A", "SEAMS", "A2APartners", "CrossingRecord", "build_a2a_graph",
+__all__ = ["GRANTS", "OWNERS_A2A", "SEAMS", "A2APartners",
+           "CrossingRecord", "build_a2a_graph",
            "connect_partners", "in_process_http"]

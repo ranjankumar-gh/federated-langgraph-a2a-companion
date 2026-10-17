@@ -5,19 +5,36 @@ asks for a police report reference on claims over 10,000 by calling interrupt(),
 executor turns that pause into an input-required task. Release 2026.12 stops asking and
 looks the reference up in the police records service instead, which is slow. The caller
 never reads Risk's checkpoint; it sees a task, perhaps a question, and one artifact.
+
+Risk's fraud assistant, when deployed, may call Northgate's estimate_history as a remote
+skill tool: the peer seam. `assistant` stands in for the model's tool choices. Since
+Chapter 6, Risk's tool client can only mint a link under the chain Risk verified on the
+screening request; `forwards=True` deploys the incident's client instead, which sends
+on the Authorization header the screening request arrived with.
 """
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, TypedDict
 
+import httpx
+from a2a.server.context import ServerCallContext
+from langchain_core.tools import StructuredTool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
-from starlette.applications import Starlette
+from pydantic import BaseModel
+from starlette.types import ASGIApp
 
 from meridian.agents import screen_fraud
-from seamkit.server import GraphExecutor, a2a_app, agent_card
+from meridian.identity import KEYS, MERIDIAN_TRUSTS
+from meridian.incident import ForwardingAuth
+from seamkit.delegation import DelegationAuth, Grant, Guard, as_peer, inbound_chain
+from seamkit.errors import SeamError
+from seamkit.remote import connect
+from seamkit.server import GraphExecutor, a2a_app, agent_card, delegation_config
+from seamkit.tools import remote_skill_tool
 
 RISK_URL = "http://risk.meridian.test/"
 POLICE_REPORT_OVER = 10_000.0
@@ -30,6 +47,24 @@ class RiskScreenState(TypedDict, total=False):
     police_report: str
     fraud_score: float
     fraud_signals: list[str]
+    history_seen: list[dict[str, Any]]  # what the assistant's tool calls came back with
+
+
+# A model's tool choices, given the claim and what earlier calls returned: the next
+# call's arguments, or None to stop. Tests script it; no model key is needed.
+Assistant = Callable[[dict[str, Any], list[dict[str, Any]]], dict[str, Any] | None]
+
+
+class HistoryArgs(BaseModel):
+    """The arguments Risk wrote for Northgate's estimate_history: the card has none."""
+
+    claim_id: str | None = None
+    shop: str | None = None
+
+
+# Risk's link to Northgate: estimate_history for the claim it is screening, no further.
+NORTHGATE_GRANT = Grant(frozenset({"estimate_history"}), frozenset({"claim_id"}), 0)
+MAX_TOOL_CALLS = 3
 
 
 def require_police_report(state: RiskScreenState) -> RiskScreenState:
@@ -46,7 +81,8 @@ def screen(state: RiskScreenState) -> RiskScreenState:
 
 
 def build_risk_graph(checkpointer: InMemorySaver,
-                     lookups: asyncio.Event | None = None) -> Any:
+                     lookups: asyncio.Event | None = None,
+                     consult: Any = None) -> Any:
     async def look_up_police_report(state: RiskScreenState) -> RiskScreenState:
         if float(state["claim"]["amount"]) <= POLICE_REPORT_OVER:
             return {}
@@ -58,7 +94,12 @@ def build_risk_graph(checkpointer: InMemorySaver,
     first = require_police_report if lookups is None else look_up_police_report
     graph.add_node(first.__name__, first)
     graph.add_node("screen", screen)
-    graph.add_edge(START, first.__name__)
+    if consult is not None:  # the assistant looks before the police-report question
+        graph.add_node("consult_northgate", consult)
+        graph.add_edge(START, "consult_northgate")
+        graph.add_edge("consult_northgate", first.__name__)
+    else:
+        graph.add_edge(START, first.__name__)
     graph.add_edge(first.__name__, "screen")
     graph.add_edge("screen", END)
     return graph.compile(checkpointer=checkpointer)
@@ -69,22 +110,65 @@ class RiskPartner:
     """Risk's deployment: its graph, its checkpointer, its executor, its app.
 
     Passing `lookups` deploys the 2026.12 behaviour: no question for the caller, and a
-    records lookup that finishes only when the event is set.
+    records lookup that finishes only when the event is set. Passing `assistant` deploys
+    the fraud assistant and its Northgate tool; `peers` holds Northgate's address.
     """
 
     release: str = "2026.09"
     checkpointer: InMemorySaver = field(default_factory=InMemorySaver)
     lookups: asyncio.Event | None = None
+    assistant: Assistant | None = None
+    forwards: bool = False  # the incident's tool client
+    peers: dict[str, tuple[str, ASGIApp]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        self.graph = build_risk_graph(self.checkpointer, self.lookups)
+        consult = self._consult_northgate if self.assistant else None
+        self.graph = build_risk_graph(self.checkpointer, self.lookups, consult)
         self.executor = GraphExecutor(
             self.graph, "fraud_screening",
             to_input=lambda claim: {"claim": claim},
-            to_artifact=lambda out: {"fraud_score": out["fraud_score"]})
+            to_artifact=lambda out: {"fraud_score": out["fraud_score"]},
+            configure=self._configure)
         self.card = agent_card("Risk fraud screening", RISK_URL, self.release,
                                {"screen_fraud": "Fraud score 0-100 for one claim"})
-        self.app: Starlette = a2a_app(self.card, self.executor)
+        inner = a2a_app(self.card, self.executor)
+        self.guard = Guard(inner, "risk", MERIDIAN_TRUSTS)
+        self.app: ASGIApp = inner if self.forwards else self.guard
+        self._tool: StructuredTool | None = None
+
+    def _configure(self, call: ServerCallContext) -> dict[str, Any]:
+        if self.forwards:  # what the incident's client reads and sends on
+            headers: dict[str, str] = call.state.get("headers", {})
+            return {"authorization": headers.get("authorization", "")}
+        return delegation_config(call)
+
+    async def history_tool(self) -> StructuredTool:
+        """Northgate's estimate_history as a tool, on a client that mints or forwards."""
+        if self._tool is None:
+            url, app = self.peers["northgate"]
+            http = httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=as_peer(app, "risk")), base_url=url)
+            northgate = await connect(url, http)
+            http.auth = ForwardingAuth() if self.forwards else DelegationAuth(
+                "risk", KEYS["risk"], "northgate", NORTHGATE_GRANT, inbound_chain,
+                northgate.card)
+            self._tool = remote_skill_tool(northgate, "estimate_history", "Northgate",
+                                           HistoryArgs,
+                                           {"shop": "shop", "estimates": "estimates"},
+                                           log=lambda record: None)
+        return self._tool
+
+    async def _consult_northgate(self, state: RiskScreenState) -> RiskScreenState:
+        assert self.assistant is not None
+        tool = await self.history_tool()
+        seen: list[dict[str, Any]] = []
+        while len(seen) < MAX_TOOL_CALLS and (
+                args := self.assistant(state["claim"], seen)) is not None:
+            try:
+                seen.append(await tool.ainvoke(args))
+            except SeamError as exc:  # a tool error goes back to the model, as text
+                seen.append({"error": type(exc).__name__, "detail": exc.detail})
+        return {"history_seen": seen}
 
     async def finish_lookups(self) -> None:
         """Let every pending records lookup answer, and wait for Risk's tasks to end."""
