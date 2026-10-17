@@ -9,17 +9,25 @@ RemoteAgentNode is the fix.
 LinkOnReturn is Chapter 3's RemoteAgentNode as Chapter 3 printed it, with its thread link.
 The link reaches the checkpoint only when the node returns, so a task that comes back
 unfinished raises TaskUnfinished and takes its ids with it. The task ledger is the fix.
+
+Chapter 6's incident is the authority on the wire before delegation chains: per-partner
+workload tokens that say who is calling and nothing about on whose behalf, a Northgate
+that accepts any valid Meridian service token from any Meridian workload, and a Risk
+tool client that forwards the Authorization header of the request that started its run.
+The delegation chain (seamkit.delegation) is the fix.
 """
 
-from collections.abc import Mapping
+from collections.abc import Generator, Mapping
 from typing import Any
 
+import httpx
 from a2a.client import ClientCallContext
 from a2a.helpers import get_data_parts, new_data_message
 from a2a.types import Role, SendMessageRequest, Task, TaskState
 from langgraph.types import interrupt
 
-from seamkit.remote import PartnerConnection, RemoteAgentNode, question_of
+from seamkit.delegation import as_peer, run_value
+from seamkit.remote import PartnerConnection, RemoteAgentNode, connect, question_of
 
 RISK_FIELDS = ("claim_id", "amount", "days_to_report", "prior_claims")
 
@@ -66,3 +74,45 @@ class LinkOnReturn(RemoteAgentNode):
             return {"thread_links": links}  # checkpoint the link before interrupt()
         return {**self._outcome(task), "thread_links": links,
                 "completed": [self.seam.name]}
+
+
+# Chapter 6 ----------------------------------------------------------------------------
+
+# Chapter 3's per-partner workload tokens: each says the caller is the Claims service,
+# and authorises nothing on anyone's behalf.
+WORKLOAD_TOKENS = {"Risk": "claims-workload-risk", "Northgate": "claims-workload-ng",
+                   "Finance": "claims-workload-fin"}
+OWNER_OF_SEAM = {"fraud_screening": "Risk", "repair_estimate": "Northgate",
+                 "payments": "Finance"}
+
+
+def introspect(token: str) -> str:
+    """Meridian's answer to "is this a valid service token?": its owner, or ""."""
+    return "Claims" if token in WORKLOAD_TOKENS.values() else ""
+
+
+def tokened_http(url: str, app: Any, token: str, workload: str) -> httpx.AsyncClient:
+    """Chapter 3's client: a Meridian workload, presenting a bearer workload token."""
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=as_peer(app, workload)),
+                             base_url=url, headers={"Authorization": f"Bearer {token}"})
+
+
+async def connect_with_tokens(
+        apps: Mapping[str, tuple[str, Any]]) -> dict[str, PartnerConnection]:
+    """Claims' partner connections as Chapter 3 built them, before delegation."""
+    out: dict[str, PartnerConnection] = {}
+    for seam, (url, app) in apps.items():
+        token = WORKLOAD_TOKENS[OWNER_OF_SEAM[seam]]
+        out[seam] = await connect(url, tokened_http(url, app, token, "claims"))
+    return out
+
+
+class ForwardingAuth(httpx.Auth):
+    """The incident: the client sends on whatever credential its run arrived with."""
+
+    def auth_flow(self, request: httpx.Request,
+                  ) -> Generator[httpx.Request, httpx.Response, None]:
+        inbound = run_value("authorization")
+        if inbound:
+            request.headers["Authorization"] = inbound  # the confused deputy, one line
+        yield request

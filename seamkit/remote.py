@@ -23,6 +23,7 @@ from langgraph.types import interrupt
 
 from seamkit.cards import card_digest
 from seamkit.errors import (
+    DelegationRefused,
     MalformedAnswer,
     PartnerFailed,
     PartnerNeedsAuth,
@@ -108,6 +109,18 @@ def log_crossing(record: CrossingRecord) -> None:
     crossing_logger.info("seam crossing", extra={"crossing": asdict(record)})
 
 
+def refused(exc: A2AClientError) -> str:
+    """The partner guard's reason if this is its 403 refusal; "" for an outage."""
+    cause = exc.__cause__
+    if not (isinstance(cause, httpx.HTTPStatusError)
+            and cause.response.status_code == 403):
+        return ""
+    try:
+        return str(cause.response.json()["error"]["message"])
+    except (ValueError, KeyError, TypeError):
+        return "refused"
+
+
 def question_of(task: Task) -> dict[str, Any]:
     """The partner's question, as the data part of its input-required status message."""
     parts = get_data_parts(task.status.message.parts)
@@ -121,7 +134,8 @@ class RemoteAgentNode:
     seam: SeamSpec
     partner: PartnerConnection
     log: Callable[[CrossingRecord], None] = field(default=log_crossing)
-    authority: str = ""  # the name of the credential this node presents
+    # Names the authority a task is sent under, never its value: the run's chain id.
+    authority: Callable[[], str] = field(default=lambda: "")
 
     async def __call__(self, state: Mapping[str, Any]) -> dict[str, Any]:
         name = self.seam.name
@@ -153,11 +167,15 @@ class RemoteAgentNode:
     def intend(self) -> LedgerEntry:
         """The first version of this seam's entry: nothing sent yet, a key minted."""
         return intended(self.seam.name, self.seam.skill, card_digest(self.partner.card),
-                        self.authority, self.partner.release)
+                        self.authority(), self.partner.release)
 
     async def call_once(self, data: Mapping[str, Any]) -> dict[str, Any]:
-        """One task and no ledger entry: the tool call shape (seamkit.tools)."""
-        return self._outcome(await self._send(data))
+        """One task and no ledger entry: the tool call shape (seamkit.tools).
+
+        An argument the model left unset does not cross: only what it chose is sent.
+        """
+        chosen = {k: v for k, v in data.items() if v is not None}
+        return self._outcome(await self._send(chosen))
 
     def _waits_for_us(self, task: Task) -> bool:
         return self.seam.asks_caller and task.status.state == INPUT_REQUIRED
@@ -196,8 +214,13 @@ class RemoteAgentNode:
                     request, context=ClientCallContext(timeout=self.seam.timeout)):
                 if event.HasField("task"):
                     task = event.task
+        except DelegationRefused as exc:  # refused on our side: nothing was sent
+            self.log(record(error=type(exc).__name__))
+            raise
         except A2AClientError as exc:
             self.log(record(error=type(exc).__name__))
+            if why := refused(exc):
+                raise PartnerRejected(self.seam.name, why) from exc
             raise PartnerUnavailable(self.seam.name, str(exc)) from exc
         except A2AError as exc:
             self.log(record(error=type(exc).__name__))
@@ -215,8 +238,13 @@ class RemoteAgentNode:
             task = await self.partner.client.get_task(
                 GetTaskRequest(id=task_id),
                 context=ClientCallContext(timeout=self.seam.timeout))
+        except DelegationRefused as exc:
+            self.log(record(task_id=task_id, error=type(exc).__name__))
+            raise
         except A2AClientError as exc:
             self.log(record(task_id=task_id, error=type(exc).__name__))
+            if why := refused(exc):
+                raise PartnerRejected(self.seam.name, why, task_id) from exc
             raise PartnerUnavailable(self.seam.name, str(exc), task_id) from exc
         except A2AError as exc:
             self.log(record(task_id=task_id, error=type(exc).__name__))
