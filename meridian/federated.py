@@ -23,6 +23,7 @@ from meridian.inprocess import ClaimGraph, build_graph
 from meridian.risk_server import RISK_URL, RiskPartner
 from northgate.server import NORTHGATE_URL, NorthgatePartner
 from seamkit.delegation import DelegationAuth, Grant, as_peer, chain_id
+from seamkit.inventory import SeamInventory
 from seamkit.remote import (
     CrossingRecord,
     PartnerConnection,
@@ -111,6 +112,20 @@ async def connect_partners(
     return out
 
 
+def with_authority(inventory: SeamInventory,
+                   grants: Mapping[str, Grant] = GRANTS) -> SeamInventory:
+    """Fill each seam's authority answer from its grant, never by hand."""
+    for entry in inventory.entries:
+        grant = grants.get(entry.callee)
+        if grant is not None:
+            onward = sorted(grant.skills - {SEAMS[entry.callee].skill})
+            entry.answers["authority"] = (
+                f"chain for {SEAMS[entry.callee].skill}"
+                + (f", may pass on {', '.join(onward)}" if onward else "")
+                + f"; {grant.hops} hop(s) below")
+    return inventory
+
+
 def run_chain_id(issuer: MeridianIssuer = CLAIMS_ISSUER) -> str:
     """What a ledger entry records as its authority: the run's chain, by id."""
     return chain_id(issuer.run_chain())
@@ -132,6 +147,6 @@ def build_a2a_graph(connections: Mapping[str, PartnerConnection],
     return build_graph(a2a_workers(connections, log, seams), checkpointer)
 
 
-__all__ = ["GRANTS", "OWNERS_A2A", "SEAMS", "A2APartners",
+__all__ = ["GRANTS", "with_authority", "OWNERS_A2A", "SEAMS", "A2APartners",
            "CrossingRecord", "build_a2a_graph",
            "connect_partners", "in_process_http"]

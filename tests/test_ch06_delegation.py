@@ -11,8 +11,15 @@ from a2a.utils.errors import TaskNotFoundError
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from langchain_core.runnables import RunnableConfig
 
-from meridian.federated import GRANTS, SEAMS, A2APartners, connect_partners
-from meridian.federated import in_process_http
+from meridian.federated import (
+    GRANTS,
+    OWNERS_A2A,
+    SEAMS,
+    A2APartners,
+    connect_partners,
+    in_process_http,
+    with_authority,
+)
 from meridian.identity import (
     ADJUSTER,
     ADJUSTER_SESSION,
@@ -45,6 +52,7 @@ from seamkit.delegation import (
     sign,
     verify,
 )
+from seamkit.inventory import inventory_from_graph
 from seamkit.errors import DelegationRefused, PartnerNeedsInput, PartnerRejected
 from seamkit.remote import RemoteAgentNode, SeamSpec, connect
 from tests.wire import Federation, as_run, thread
@@ -277,3 +285,13 @@ async def test_an_untrusted_card_receives_no_authority() -> None:
     with as_run(thread("u1")), pytest.raises(DelegationRefused, match="trust policy"):
         await node.call_once({"claim_id": "CLM-1001", "damaged_parts": ["door"]})
     assert partners.northgate.guard.log == []  # nothing was sent
+
+
+async def test_the_inventory_reads_each_seams_authority_from_its_grant() -> None:
+    graph = await Federation().graph()
+    inventory = with_authority(inventory_from_graph(graph, OWNERS_A2A))
+    answers = {e.callee: e.answers["authority"] for e in inventory.entries}
+    assert answers["fraud_screening"] == (
+        "chain for screen_fraud, may pass on estimate_history; 1 hop(s) below")
+    assert answers["payments"] == "chain for pay_claim; 0 hop(s) below"
+    assert all("authority" not in e.open_properties() for e in inventory.entries)
