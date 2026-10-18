@@ -46,7 +46,9 @@ def read_notes(reader: Reader, notes: str, parts: list[str]) -> NoteFindings:
     try:
         found = NoteFindings.model_validate(raw)
     except ValidationError as exc:
-        raise MalformedAnswer(REVIEW, "the reader answered outside NoteFindings") from exc
+        raise MalformedAnswer(
+            REVIEW, "the reader answered outside NoteFindings"
+        ) from exc
     if not set(found.parts) <= set(parts) & set(PART_PRICES):
         raise MalformedAnswer(REVIEW, "the reader named a part the claim lacks")
     return found
