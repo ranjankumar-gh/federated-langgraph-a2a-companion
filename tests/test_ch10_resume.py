@@ -406,3 +406,13 @@ def test_an_entry_from_before_this_chapter_still_loads() -> None:
     assert set(LedgerEntry.__required_keys__) <= set(old)
     assert {"waiting_on", "asked", "since", "terms"} <= set(
         LedgerEntry.__optional_keys__)
+
+
+def test_a_reassignment_at_the_partner_does_not_restart_the_wait() -> None:
+    first = paused_task(S.TASK_STATE_WORKING, WAITING)
+    entry = seamkit.ledger.observe(recorded(first), first, "2026.12")
+    other = paused_task(S.TASK_STATE_WORKING,
+                        {"waiting_on": "finance/alternate_approver"})
+    later = seamkit.ledger.observe(entry, other, "2026.12")
+    assert later["waiting_on"] == "finance/alternate_approver"
+    assert later["since"] == entry["since"] == T0

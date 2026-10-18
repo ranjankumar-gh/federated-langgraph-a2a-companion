@@ -111,7 +111,9 @@ def paused(entry: LedgerEntry, seen: LedgerEntry, task: Task) -> LedgerEntry:
     parts = get_data_parts(message.parts) if message.parts else []
     said = parts[0] if parts else {}
     to = str(said.get("to") or said.get("waiting_on") or "")
-    same = (entry["state"], entry.get("waiting_on", "")) == (seen["state"], to)
+    # Only a new state restarts the clock: a partner that reassigns a waiting task to
+    # someone else changes who it waits on, never how long the caller has waited.
+    same = entry["state"] == seen["state"]
     asked = question_digest(said) if seen["state"] == "input-required" else ""
     return {**seen, "waiting_on": to, "asked": asked,
             "since": entry.get("since", CLOCK()) if same else CLOCK()}
