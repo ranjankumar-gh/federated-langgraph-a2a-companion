@@ -185,7 +185,7 @@ contract_logger = logging.getLogger("seamkit.contract")
 
 
 def terms_digest(connection: "PartnerConnection", skill: str) -> str:
-    """The skill's terms in force, hashed: what a resume compares when a card changes."""
+    """The skill's terms in force, hashed: what a resume compares if the card changes."""
     held = connection.terms[0].skills.get(skill) if connection.terms else None
     raw = json.dumps(asdict(held) if held else {}, sort_keys=True, default=str)
     return "sha256:" + hashlib.sha256(raw.encode()).hexdigest()
@@ -294,7 +294,8 @@ def question_of(task: Task) -> dict[str, Any]:
 
 def addressee(task: Task) -> str:
     """Who the partner says a paused task waits on, "owner/role"; "" if it names none."""
-    parts = get_data_parts(task.status.message.parts) if task.status.message.parts else []
+    message = task.status.message
+    parts = get_data_parts(message.parts) if message.parts else []
     said = parts[0] if parts else {}
     return str(said.get("to") or said.get("waiting_on") or "")
 

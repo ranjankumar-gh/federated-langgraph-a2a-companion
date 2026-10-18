@@ -1,4 +1,4 @@
-"""The cross-owner resume state machine: what a caller does with a task it recorded paused.
+"""The cross-owner resume state machine: what a caller does with a recorded pause.
 
 A2A's input-required asks the client, never a person. So every paused task on a seam is
 read through one table: the state the partner reports, and who the pause waits on,
@@ -159,7 +159,7 @@ async def sweep(graph: Any, threads: Mapping[str, RunnableConfig],
     return woken
 
 
-# Time travel stops at the seam ---------------------------------------------------------
+# Time travel stops at the seam -------------------------------------------------------
 
 async def fork(graph: Any, config: RunnableConfig,
                checkpoint_id: str) -> RunnableConfig:

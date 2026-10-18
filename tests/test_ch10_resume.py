@@ -102,7 +102,7 @@ def asked_of(out: dict[str, Any]) -> dict[str, Any]:
     return question
 
 
-# The incident ---------------------------------------------------------------------------
+# The incident -------------------------------------------------------------------------
 
 async def test_the_incident_two_claims_people_approve_and_nobody_at_finance(
         clock: Clock) -> None:
@@ -122,9 +122,10 @@ async def test_the_incident_two_claims_people_approve_and_nobody_at_finance(
     assert meridian.finance.executor.waiting == {}  # Finance's approver: never asked
 
 
-# Addressed interrupts and routing by addressee -----------------------------------------
+# Addressed interrupts and routing by addressee ----------------------------------------
 
-async def test_a_question_for_finances_people_never_reaches_claims(clock: Clock) -> None:
+async def test_a_question_for_finances_people_never_reaches_claims(
+        clock: Clock) -> None:
     meridian = TwoParty(clock)
     graph = await meridian.graph()
     out = await graph.ainvoke(clean_claim(), thread("a1"))
@@ -168,7 +169,7 @@ async def test_a_seam_that_names_roles_refuses_a_question_that_names_nobody(
     assert not (await graph.aget_state(thread("r2"))).interrupts
 
 
-# An approval is a credential -----------------------------------------------------------
+# An approval is a credential ----------------------------------------------------------
 
 @pytest.mark.parametrize("who, change", [
     ("bare", {}),  # Chapter 3's answer: a value anyone can type
@@ -187,13 +188,14 @@ async def test_finance_refuses_an_answer_that_does_not_prove_who_approved(
     assert meridian.finance.paid == []
 
 
-# The cross-owner resume state machine ---------------------------------------------------
+# The cross-owner resume state machine -------------------------------------------------
 
 def paused_task(state: int, said: dict[str, Any] | None = None) -> Task:
     message = Message(message_id="m", role=Role.ROLE_AGENT,
                       parts=[new_data_part(said)] if said else [])
     return Task(id="t-1", context_id="c-1",
-                status=TaskStatus(state=state, message=message))  # type: ignore[arg-type]
+                status=TaskStatus(state=state,  # type: ignore[arg-type]
+                                  message=message))
 
 
 def recorded(task: Task, **changes: Any) -> LedgerEntry:
@@ -224,7 +226,8 @@ S = TaskState
 def test_every_paused_case_has_one_step(state: int, said: dict[str, Any] | None,
                                         step: str) -> None:
     task = paused_task(state, said)
-    asked = question_digest(said) if said and state == S.TASK_STATE_INPUT_REQUIRED else ""
+    asks = said and state == S.TASK_STATE_INPUT_REQUIRED
+    asked = question_digest(said) if said and asks else ""
     assert resume_step(recorded(task, asked=asked), task, HELD, T0) == step
 
 
@@ -245,7 +248,7 @@ def test_the_rechecks_run_in_order_and_each_one_wins() -> None:
     # An entry an earlier release wrote: same card, so it waits; a new card holds it,
     # because nothing recorded proves the terms were the same.
     assert resume_step(before, waiting, HELD, T0) == "wait"  # type: ignore[arg-type]
-    assert resume_step(before, waiting, new_card, T0) == "hold"  # type: ignore[arg-type]
+    assert resume_step(before, waiting, new_card, T0) == "hold"  # type: ignore
 
 
 def test_the_table_names_every_paused_state_and_only_paused_ones() -> None:
@@ -253,7 +256,7 @@ def test_the_table_names_every_paused_state_and_only_paused_ones() -> None:
     assert not PAUSED & TERMINAL
 
 
-# The wait horizon, and six days on one clock -------------------------------------------
+# The wait horizon, and six days on one clock ------------------------------------------
 
 def test_the_contract_holds_the_wait_horizon() -> None:
     claims = EXPECTATIONS[PAY]
@@ -262,7 +265,8 @@ def test_the_contract_holds_the_wait_horizon() -> None:
                 if "wait" in b.detail]  # 48 h at Finance, inside Claims' 72 h
     slow = replace(FINANCE_TERMS_2026_12, skills={"pay_claim": replace(
         FINANCE_TERMS_2026_12.skills["pay_claim"], wait_seconds=96 * 3600)})
-    assert any("may wait 345600 s" in b.detail for b in check(slow, claims, NO_CROSSING))
+    found = check(slow, claims, NO_CROSSING)
+    assert any("may wait 345600 s" in b.detail for b in found)
     silent = replace(FINANCE_TERMS_2026_12, skills={"pay_claim": replace(
         FINANCE_TERMS_2026_12.skills["pay_claim"], wait_seconds=None)})
     assert any("no wait horizon" in b.detail
@@ -287,9 +291,10 @@ async def test_six_days_the_chain_expires_and_the_resume_renews_it(
     threads = {"d6": thread("d6")}
     nodes = a2a_workers(meridian.fed.connections, issuer=meridian.issuer)
     assert await sweep(graph, threads, nodes, set()) == {}  # nothing moved: no run
-    clock.advance(2 * DAY)  # Finance reassigns at its 48 h horizon; the alternate says yes
+    clock.advance(2 * DAY)  # 48 h: Finance reassigns; its alternate approver says yes
     # Finance's commit act point: the adjuster's 15-minute chain expired on day 0.
-    assert await meridian.finance.approve(entry["task_id"], "finance:fa-31") == "expired"
+    why = await meridian.finance.approve(entry["task_id"], "finance:fa-31")
+    assert why == "expired"  # auth-required, the alternate's answer held
     woken = await sweep(graph, threads, nodes, set())
     assert woken == {"d6": "done"}  # read auth-required, renewed, read completed
     out = (await graph.aget_state(thread("d6"))).values
@@ -312,7 +317,7 @@ def context() -> ServerCallContext:
     return ServerCallContext()
 
 
-# What changed while the person was away -------------------------------------------------
+# What changed while the person was away -----------------------------------------------
 
 @pytest.mark.parametrize("release, ends", [("2026.12.1", TaskUnfinished),
                                            ("2026.13", ContractBreach)])
@@ -349,7 +354,7 @@ async def test_an_answer_to_the_old_question_is_never_sent(clock: Clock) -> None
     assert sent == []  # the approval of 3,000 never left Claims
 
 
-# Time travel stops at the seam ----------------------------------------------------------
+# Time travel stops at the seam --------------------------------------------------------
 
 async def paid_thread(fed: Federation, tid: str) -> tuple[ClaimGraph, str]:
     """CLM-1001 settled on Finance 2026.11, and the checkpoint before its payment."""

@@ -140,5 +140,6 @@ def follow_on(entry: LedgerEntry) -> LedgerEntry:
     """A new task in the same context, once this entry's task is final."""
     return {**entry, "idempotency_key": uuid.uuid4().hex, "task_id": "",
             "state": "intended", "seen_at": now(), "wrote": [],
-            "waiting_on": "", "asked": "", "earlier": [*entry["earlier"], entry["task_id"]],
+            "waiting_on": "", "asked": "",
+            "earlier": [*entry["earlier"], entry["task_id"]],
             "version": entry["version"] + 1}
