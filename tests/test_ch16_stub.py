@@ -54,6 +54,7 @@ from stub.faults import Fault, FaultScript
 from stub.recording import Exchange, from_baseline, load
 from stub.server import STUB_KID, StubOutOfContract, StubPartner
 from tests.test_ch11_delivery import KEY, MINUTE, PUSHED, RECEIVER, Bell, Late
+from tests.test_ch14_containment import FLOOD
 from tests.wire import Federation
 
 
@@ -373,6 +374,19 @@ async def test_ch11_a_forged_push_writes_nothing(clock: Clock) -> None:
     assert await queue.entry("r01", SEAM) == before
     await claims.stub.finish(task_id)  # the real push rings, and the run reads
     assert await queue.drain() == {"r01": "done"}
+
+
+async def test_ch14_a_push_flood_opens_the_receivers_breaker(clock: Clock) -> None:
+    claims = OnStub(clock, Fault("hang"))
+    queue, task_id = await claims.start()
+    flood = SeamBreaker(SEAM, "Northgate", "estimate_repair", FLOOD)
+    claims.late.app = receiver(KEY, queue, RateLimit(20, MINUTE, clock),
+                               flood={SEAM: flood})
+    statuses = []
+    for _ in range(3 * 25):  # 25 a minute for three minutes, past the limit of 20
+        statuses.append(await claims.stub.forge(task_id))
+        clock.advance(MINUTE / 25)
+    assert flood.state == "open" and statuses[-1] == 503
 
 
 # The fault catalogue: Chapter 15 ------------------------------------------------------
