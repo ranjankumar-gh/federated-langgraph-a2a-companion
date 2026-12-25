@@ -333,6 +333,10 @@ class NorthgateExecutor(AgentExecutor):
                 str(request["claim_id"]), "")
         await self._commit(updater, context.task_id, caller, ActPoint.COMMIT)
 
+    def done(self, task_id: str) -> bool:
+        """Did any work come of this task? If not, a repeat of its key may still start it."""
+        return task_id in self.keys
+
     async def _commit(self, updater: TaskUpdater, task_id: str, caller: Any,
                       point: ActPoint) -> None:
         """The act point before a result leaves Northgate: does the chain still hold?"""

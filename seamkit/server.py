@@ -440,14 +440,23 @@ class KeyedHandler(DefaultRequestHandler):
         if kept and self.now() - kept.at < window:  # a repeat inside the window
             if kept.digest != asked:  # the same key for another request
                 raise InvalidParamsError(message="key reused for a different request")
-            if index in self.opening:  # the first is still being answered
-                await self.opening[index].wait()
-            task = await self.task_store.get(kept.task, context)
-            if not isinstance(task, Task):
+            while True:
+                while index in self.opening:  # an earlier send is still being answered
+                    await self.opening[index].wait()
+                await asyncio.sleep(0)  # the SDK forgets a send that failed one turn late
+                task = await self.task_store.get(kept.task, context)
+                if isinstance(task, Task):
+                    return apply_history_length(task, params.configuration)
+                if index not in self.opening:  # no other repeat got here first
+                    break
+            if self._begun(kept.task):
                 raise InvalidParamsError(message="key names a task no longer held")
-            return apply_history_length(task, params.configuration)
-        opens = context.state["opens"] = str(uuid.uuid4())
-        self.keys[index] = Kept(asked, self.now(), opens)  # kept before any work
+        else:
+            kept = Kept(asked, self.now(), str(uuid.uuid4()))
+        # A key whose task was never begun is sent as if for the first time, under the
+        # same id and in the same window
+        context.state["opens"] = kept.task
+        self.keys[index] = kept  # kept before any work
         self.opening[index] = asyncio.Event()
         try:
             return await self._send(params, context)
@@ -457,6 +466,12 @@ class KeyedHandler(DefaultRequestHandler):
             raise  # after that the key still names the task, whatever became of it
         finally:
             self.opening.pop(index).set()
+
+    def _begun(self, task_id: str) -> bool:
+        """Did any work come of this task? The executor's own log says, whatever the
+        task store has lost; with no such log, it may have."""
+        done = getattr(self.agent_executor, "done", None)
+        return done is None or bool(done(task_id))
 
     async def _send(self, params: SendMessageRequest,
                     context: ServerCallContext) -> Message | Task:

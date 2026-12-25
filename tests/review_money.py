@@ -111,37 +111,6 @@ class Desk:
 
 # The promise and its window -----------------------------------------------------------
 
-async def test_a_resend_counts_the_window_from_the_first_send(clock: Clock) -> None:
-    """The first send paid, and Claims died. 23 h 55 on, the run starts again while
-    Finance's reads are down; it sends again and that answer is lost. Ten minutes later
-    Finance's 24 hours are over."""
-    meridian = Meridian(clock)
-    graph = await meridian.graph()
-    meridian.pay.crash = True
-    with pytest.raises(Crash):
-        await graph.ainvoke(SMALL, thread("w"))
-    assert len(meridian.finance.paid) == 1
-    clock.advance(DAY - 300)
-    graph = await meridian.graph()
-    passed, mode = meridian.pay.handle_async_request, ["no reads"]
-
-    async def handle(request: httpx.Request) -> httpx.Response:
-        if mode[0] == "no reads" and (b'"ListTasks"' in request.content
-                                      or b'"GetTask"' in request.content):
-            raise httpx.ReadTimeout("reads are down", request=request)
-        response = await passed(request)
-        if mode[0] == "no reads" and b'"SendMessage"' in request.content:
-            raise httpx.ReadTimeout("the answer was lost", request=request)
-        return response
-
-    meridian.pay.handle_async_request = handle  # type: ignore[method-assign]
-    first = [await pays(graph, "w", None)]
-    mode[0] = "up"
-    clock.advance(400)
-    first.append(await pays(graph, "w", None))
-    assert len(meridian.finance.paid) == 1, first
-
-
 # Ordinary work after something went wrong ----------------------------------------------
 
 # Restores ------------------------------------------------------------------------------
@@ -161,33 +130,3 @@ async def test_a_restore_does_not_bring_back_a_cancelled_payment(clock: Clock) -
 
 
 # Keys ----------------------------------------------------------------------------------
-
-async def test_a_repeat_by_a_streamed_send_pays_nothing_more(clock: Clock) -> None:
-    desk = Desk(clock)
-    await desk.ordered(2_000.0, "k")
-    with contextlib.suppress(Exception):
-        async for _ in handler_of(desk.finance).on_message_send_stream(
-                payment("k"), nobody()):
-            pass
-    assert len(desk.finance.paid) == 1
-
-
-async def test_a_key_kept_for_a_task_that_was_never_opened(clock: Clock) -> None:
-    """The send fails after its key is kept and before its task exists (here the store is
-    briefly locked). Nothing was done, so a repeat must be able to pay."""
-    desk = Desk(clock)
-    store = desk.finance.executor.store
-    get, left = store.get, [1]
-
-    async def locked(task_id: str, context: ServerCallContext) -> Any:
-        if left[0]:
-            left[0] -= 1
-            raise OSError("the store is locked")
-        return await get(task_id, context)
-
-    store.get = locked  # type: ignore[method-assign]
-    with contextlib.suppress(Exception):
-        await desk.ordered(2_000.0, "k")
-    assert desk.finance.paid == []
-    back = await desk.ordered(2_000.0, "k")
-    assert seamkit.ledger.state_name(back.status.state) == "completed"

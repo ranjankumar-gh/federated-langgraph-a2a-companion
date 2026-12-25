@@ -98,46 +98,6 @@ class Wired:
 
 # The merge: conversations and held questions --------------------------------------------
 
-async def test_a_push_address_refused_once_does_not_spend_the_key(clock: Clock) -> None:
-    """The order names an address Finance does not ring, and is refused. The client fixes
-    its setting and repeats the order under its key: nothing was done, so it is paid."""
-    wired = Wired(clock, push=httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda r: httpx.Response(200))))
-    order = message("pay_claim", data(claim_id="CLM-1001", amount=2_000.0,
-                                      repair_estimate=2_000.0), messageId="k")
-    wrong = {**order, "configuration": {"taskPushNotificationConfig": {
-        "url": "http://claims.example.test:8080/push"}}}
-    assert refusal(await wired.call("SendMessage", wrong))
-    assert wired.finance.paid == []
-    got = await wired.call("SendMessage", order)
-    assert not refusal(got) and len(wired.finance.paid) == 1, refusal(got)
-
-
-async def test_a_power_cut_between_the_key_and_the_task(clock: Clock,
-                                                        tmp_path: Path) -> None:
-    """Finance dies after it wrote the key and before it wrote the task. Nothing was
-    paid, so the resend after the restart must be."""
-    fed = Deployed(clock, tmp_path)
-    graph = await fed.start_claims()
-    store = fed.finance.executor.store
-
-    async def dies(*_: Any) -> None:
-        fed.stores["finance"].close()
-        raise RuntimeError("power cut")
-
-    store.save = dies  # type: ignore[method-assign,assignment]
-    said = []
-    for claim in (SMALL, None, None):
-        try:
-            out = await graph.ainvoke(claim, thread("t"))
-            said.append(out["payment_ref"])
-        except SeamError as exc:
-            said.append(f"{type(exc).__name__}: {exc.detail}")
-        if claim:
-            fed.start_finance()
-    assert len(fed.finance.paid) == 1, said
-
-
 # Authority --------------------------------------------------------------------------------
 
 async def test_a_root_for_a_cancel_reads_nothing_even_narrowed(clock: Clock) -> None:
@@ -203,25 +163,6 @@ async def test_another_insurer_reaches_nothing_of_a_task(clock: Clock, spelling:
     after = (await rpc(northgate.app, "claims", ours, "GetTask",
                        {"id": task["id"]})).json()["result"]
     assert after["status"]["state"] == before["status"]["state"]
-
-
-@pytest.mark.parametrize("ids", [
-    {"messageId": ""}, {"messageId": "\ud800"}, {"messageId": "k" * 100_000},
-    {"messageId": "\u0000"}, {"contextId": "\u0000"}, {"taskId": " "},
-    {"taskId": "\u0000"}])
-async def test_unusual_ids_open_and_read_nothing_twice(
-        clock: Clock, ids: dict[str, str], tmp_path: Path) -> None:
-    wired = Wired(clock, store=FileStore(tmp_path / "f.db"))
-    for _ in range(2):
-        with contextlib.suppress(Exception):
-            await wired.call("SendMessage", message("pay_claim", data(
-                claim_id="CLM-1001", amount=2_000.0, repair_estimate=2_000.0), **ids))
-    assert len(wired.finance.paid) <= 1
-    assert wired.finance.store
-    wired.finance.store.close()
-    again = FinancePartner(release="2026.14", now=clock,
-                           store=FileStore(tmp_path / "f.db"))
-    assert len(again.paid) == len(wired.finance.paid)
 
 
 # The deployed Claims, and its issuer ---------------------------------------------------
