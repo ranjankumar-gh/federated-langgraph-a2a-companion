@@ -35,7 +35,11 @@ import httpx
 from a2a.server.context import ServerCallContext
 
 from a2a.helpers import get_data_parts, new_data_part, new_task_from_user_message
-from a2a.server.agent_execution import AgentExecutor, RequestContext
+from a2a.server.agent_execution import (
+    AgentExecutor,
+    RequestContext,
+    SimpleRequestContextBuilder,
+)
 from a2a.server.events import Event, EventQueue
 from a2a.server.request_handlers import DefaultRequestHandler
 from a2a.server.routes import create_agent_card_routes, create_jsonrpc_routes
@@ -156,9 +160,24 @@ def request_digest(message: Message) -> str:
 
 
 def caller_of(call: ServerCallContext) -> str:
-    """Who sent the call: the workload that holds the verified chain, else the user."""
+    """Who sent the call: the customer and workload that hold the verified chain, else
+    the user. A key is its customer's own: two companies may each have a "claims"."""
     verified = verified_of(call)
-    return verified.path[-1] if verified else call.user.user_name
+    return verified.holder if verified else call.user.user_name
+
+
+class OwnedFromTheStart(SimpleRequestContextBuilder):
+    """Tells the guard in front which task a send opened, before the executor runs."""
+
+    async def build(self, context: ServerCallContext,
+                    params: SendMessageRequest | None = None,
+                    task_id: str | None = None, context_id: str | None = None,
+                    task: Task | None = None) -> RequestContext:
+        made = await super().build(context, params, task_id, context_id, task)
+        verified = verified_of(context)
+        if verified and verified.opens and made.task_id:
+            verified.opens(made.task_id)
+        return made
 
 
 def key_windows(card: AgentCard) -> dict[str, int]:
@@ -336,6 +355,7 @@ def a2a_app(card: AgentCard, executor: AgentExecutor,
     handler = KeyedHandler(
         agent_executor=executor, task_store=store or InMemoryTaskStore(),
         agent_card=card, push_config_store=configs, push_sender=sender,
+        request_context_builder=OwnedFromTheStart(),
         windows=key_windows(card), keys={} if keys is None else keys, now=now)
     handler.countersigner = countersign
     handler.meter = meter

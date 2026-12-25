@@ -31,6 +31,7 @@ import time
 from collections.abc import Callable, Generator, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
+from functools import partial
 from itertools import pairwise
 from typing import Any
 
@@ -268,6 +269,9 @@ class Verified:
     chain_id: str
     subject: str
     tenant: str  # from the pinned root, never from the request
+    # v1.1: the guard's record of the task this request opens, called with its id before
+    # any work on it starts; None on a chain no guard is holding a request for
+    opens: Callable[[str], None] | None = field(default=None, compare=False, repr=False)
 
     @property
     def scope(self) -> Link:
@@ -276,6 +280,11 @@ class Verified:
     @property
     def path(self) -> tuple[str, ...]:
         return tuple(link.issuer for link in self.chain)
+
+    @property
+    def holder(self) -> str:
+        """The customer and its workload: a workload's name is only its own company's."""
+        return f"{self.tenant}/{self.path[-1]}"
 
 
 def verify(chain: Chain, peer: str, me: str, trusts: Mapping[str, Trust],
@@ -443,7 +452,8 @@ class Guard:
     tasks: dict[str, tuple[str, str]] = field(default_factory=dict)  # (subject, claim)
     log: list[dict[str, Any]] = field(default_factory=list)  # the partner's own record
     revoked: RevocationCheck | None = None  # Chapter 7: re-checked on every call
-    holders: dict[str, str] = field(default_factory=dict)  # task -> workload that sent it
+    # task -> who sent it, the customer and its workload (Verified.holder)
+    holders: dict[str, str] = field(default_factory=dict)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http" or scope["method"] != "POST":
@@ -452,7 +462,7 @@ class Guard:
         body = await _read_body(receive)
         rpc = _object(body)
         try:
-            verified, claim = self.check(scope, rpc)
+            verified = self.check(scope, rpc)
         except DelegationRefused as exc:
             self.log.append(self._entry(scope, rpc, exc.detail))
             await _answer(send, 403, {"jsonrpc": "2.0", "id": rpc.get("id"), "error": {
@@ -463,10 +473,9 @@ class Guard:
                 "code": -32001, "message": "Task not found"}})
             return
         self.log.append(self._entry(scope, rpc, "", verified))
-        await self.app({**scope, "auth": verified}, _replay(body, receive),
-                       self._remember(send, verified, claim))
+        await self.app({**scope, "auth": verified}, _replay(body, receive), send)
 
-    def check(self, scope: Scope, rpc: Mapping[str, Any]) -> tuple[Verified, str]:
+    def check(self, scope: Scope, rpc: Mapping[str, Any]) -> Verified:
         headers = dict(scope["headers"])
         chain = decode(headers.get(HEADER.encode(), b"").decode())
         verified = verify(chain, peer_of(scope), self.me, self.trusts, self.now())
@@ -475,11 +484,14 @@ class Guard:
         named = str(getattr(request, ON_A_TASK.get(method, ""), ""))
         if self.revoked and (why := self.revoked(verified.chain, self.now())):
             if method == "CancelTask" and self._cancels_own_task(  # the one exception
-                    named, verified, peer):
-                return verified, self._owned(named, verified, peer)
+                    named, verified):
+                return verified
             raise DelegationRevoked(self.me, why)
+        if method == LISTS:
+            return verified
         if method not in SENDS:  # a read, a cancel: bound to the task
-            return verified, self._owned(named, verified, peer)
+            self._owned(named, verified)
+            return verified
         message = request.message
         try:
             data = data_of(message)
@@ -487,63 +499,52 @@ class Guard:
             raise DelegationRefused(self.me, exc.message) from exc
         skill = _skill(message)
         task_id = message.task_id
-        claim = self._owned(task_id, verified, peer) if task_id else str(
+        claim = self._owned(task_id, verified) if task_id else str(
             data.get("claim_id", ""))
         if problems := outside(verified.scope, skill, data, claim):
             raise DelegationRefused(self.me, "; ".join(problems))
         if undoes := str(data.get("task", "")):  # Chapter 13: only its sender undoes it
             _, bound = self.tasks.get(undoes, ("", ""))
-            if self.holders.get(undoes) != peer or bound != claim:
+            if self.holders.get(undoes) != verified.holder or bound != claim:
                 raise DelegationRefused(self.me, f"task {undoes} was not sent by {peer} "
                                                  f"for {claim}")
-        return verified, claim
+        return replace(verified, opens=partial(self._opened, verified, claim))
 
-    def _cancels_own_task(self, task_id: str, verified: Verified, peer: str) -> bool:
+    def _cancels_own_task(self, task_id: str, verified: Verified) -> bool:
         """A cancel only reduces authority: allowed under a dead chain, narrowly.
 
         The task must be one this guard recorded, for the chain's person, and the call
         must come from the workload that sent it.
         """
         subject, _ = self.tasks.get(task_id, ("", ""))
-        return subject == verified.subject and self.holders.get(task_id) == peer
+        return (subject == verified.subject
+                and self.holders.get(task_id) == verified.holder)
 
-    def _owned(self, task_id: str, verified: Verified, peer: str = "") -> str:
-        """A task is readable only under a chain for its person and its claim.
+    def _owned(self, task_id: str, verified: Verified) -> str:
+        """A task is readable only under a chain for its customer, person and claim.
 
         Since Chapter 13, also under a link that names the task, from the workload that
-        sent it: a compensation reads and cancels the one task it undoes.
+        sent it: a compensation reads and cancels the one task it undoes. A task this
+        guard has no record of is nobody's, and hidden from everybody (v1.1).
         """
         subject, claim = self.tasks.get(task_id, ("", ""))
-        if not subject:
-            return ""  # not ours to judge: the handler answers for unknown tasks
+        holder = self.holders.get(task_id, "")
         named = task_id in verified.scope.tasks and claim in verified.scope.claims
-        if named and self.holders.get(task_id) == peer:
+        if named and holder == verified.holder:
             return claim
-        if subject != verified.subject or claim not in verified.scope.claims:
+        if (not subject or holder.split("/")[0] != verified.tenant
+                or subject != verified.subject or claim not in verified.scope.claims):
             raise TaskHidden(task_id)
         return claim
 
-    def _remember(self, send: Send, verified: Verified, claim: str) -> Send:
-        chunks: list[bytes] = []
+    def _opened(self, verified: Verified, claim: str, task_id: str) -> None:
+        """A send reached a task: its first sender owns it, before any work runs on it.
 
-        async def recording(message: Message) -> None:
-            if message["type"] == "http.response.body":
-                chunks.append(message.get("body", b""))
-                if not message.get("more_body"):
-                    self._record_task(b"".join(chunks), verified, claim)
-            await send(message)
-
-        return recording
-
-    def _record_task(self, body: bytes, verified: Verified, claim: str) -> None:
-        try:
-            result = json.loads(body).get("result", {})
-        except ValueError:
-            return
-        task = result.get("task", result) if isinstance(result, dict) else {}
-        if isinstance(task, dict) and task.get("id") and claim:
-            self.tasks.setdefault(str(task["id"]), (verified.subject, claim))
-            self.holders.setdefault(str(task["id"]), verified.path[-1])
+        It used to be read off the answer, so a task whose answer was a stream, an error
+        or nothing at all belonged to nobody, and anybody could read it.
+        """
+        self.tasks.setdefault(task_id, (verified.subject, claim))
+        self.holders.setdefault(task_id, verified.holder)
 
     def _entry(self, scope: Scope, rpc: Mapping[str, Any], refused: str,
                verified: Verified | None = None) -> dict[str, Any]:
