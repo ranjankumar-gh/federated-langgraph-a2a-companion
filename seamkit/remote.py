@@ -811,7 +811,7 @@ class RemoteAgentNode:
         for artifact in task.artifacts:
             for part in get_data_parts(artifact.parts):
                 answer.update(part)
-        missing = [key for key in self.seam.receives if key not in answer]
+        missing = [key for key in self._due() if key not in answer]
         wrong = ([f"artifact lacks {missing}"] if missing
                  else violations(answer, self.seam.shapes))  # the contract's shapes
         if wrong:  # the trust gradient's evidence: a malformed answer counts at once,
@@ -820,7 +820,8 @@ class RemoteAgentNode:
         if over := self.partner and self.partner.over_ceiling(self.seam.skill, answer):
             raise CardUntrusted(self.seam.name, over, task.id)
         # The field map: only the keys this seam names reach state, under our names.
-        mapped = {ours: answer[theirs] for theirs, ours in self.seam.receives.items()}
+        mapped = {ours: answer[theirs] for theirs, ours in self.seam.receives.items()
+                  if theirs in answer}
         if self.seam.rules is None:  # a seam with no ingress filter (before Chapter 8)
             self._observe(task.id, clean=True)
             return mapped
@@ -834,6 +835,16 @@ class RemoteAgentNode:
         self._observe(task.id, clean=True)
         log_findings(self.seam.name, task.id, admitted.findings)
         return admitted.update  # the tags go beside it, never inside it
+
+    def _due(self) -> list[str]:
+        """The keys an answer must have: all the seam reads, less those it reads only
+        where the partner's terms state them, if these don't (v1.1)."""
+        terms = self.partner.terms[0] if self.partner and self.partner.terms else None
+        skill = terms.skills.get(self.seam.skill) if terms else None
+        stated = {f.name for f in skill.outputs} if skill else set()
+        shapes = self.seam.shapes
+        return [key for key in self.seam.receives
+                if key in stated or key not in shapes or shapes[key].required]
 
     def _observe(self, task_id: str, clean: bool) -> None:
         if self.partner is None:  # a node built only to map an answer
@@ -978,11 +989,12 @@ class RemoteAgentNode:
         for artifact in task.artifacts:
             for part in get_data_parts(artifact.parts):
                 answer.update(part)
-        missing = [k for k in self.seam.receives if k not in answer]
+        missing = [k for k in self._due() if k not in answer]
         if wrong := ([f"artifact lacks {missing}"] if missing
                      else violations(answer, self.seam.shapes)):
             raise MalformedAnswer(self.seam.name, "; ".join(wrong), task.id)
-        mapped = {ours: answer[theirs] for theirs, ours in self.seam.receives.items()}
+        mapped = {ours: answer[theirs] for theirs, ours in self.seam.receives.items()
+                  if theirs in answer}
         if self.seam.rules is None:
             return mapped, {}
         admitted = admit(mapped, self.seam.rules, self.seam.name, task.id,

@@ -6,14 +6,23 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
+from langgraph.types import Command
 
 import seamkit.ledger
+from meridian.assembled import unusual_repair
 from meridian.drill import T0
-from meridian.federated import A2APartners
+from meridian.federated import EXPECTED, SEAMS, A2APartners
 from meridian.inprocess import ClaimState
 from meridian.saga import reopen
+from meridian.risk_server import (
+    BASIS_DEGRADED,
+    BASIS_FULL,
+    RISK_TERMS_2027_02,
+    RiskPartner,
+)
 from meridian.samples import clean_claim
 from northgate.server import NorthgatePartner
+from seamkit.contract import load_expectations, seam_spec
 from seamkit.drill import Clock
 from seamkit.errors import CardUntrusted, MalformedAnswer, SeamError
 from tests.test_ch12_retries import PAY, Meridian
@@ -97,3 +106,46 @@ async def test_a_suspended_skill_is_given_no_fresh_authority(clock: Clock) -> No
         meridian.connections[PAY].record("pay_claim").malformed.add("another")
         await graph.ainvoke(None, thread("r"))
     assert meridian.finance.paid == []
+
+
+@pytest.mark.parametrize("file", ["", ".costed", ".evidenced"])
+@pytest.mark.parametrize(("lost", "basis", "decision"), [
+    (True, BASIS_DEGRADED, "refer"), (False, BASIS_FULL, "paid")])
+async def test_no_graph_pays_a_claim_screened_without_its_history(
+        clock: Clock, file: str, lost: bool, basis: str,
+        decision: str) -> None:
+    """Risk 2027.02 says so in `basis`. Every file Claims has for the seam reads it, so
+    the claim is referred whichever graph it is in."""
+    risk = RiskPartner(release="2027.02", terms=RISK_TERMS_2027_02, now=clock,
+                       assistant=unusual_repair)
+    fed = Federation(A2APartners(risk=risk), seams={
+        **SEAMS, "fraud_screening": seam_spec(load_expectations(
+            EXPECTED / f"fraud_screening{file}.toml"))})
+    graph = await fed.graph()
+    tool = await risk.history_tool()
+
+    async def down(*args: Any, **kwargs: Any) -> Any:
+        raise SeamError("estimate_history", "down")
+
+    if lost:
+        object.__setattr__(tool, "coroutine", down)
+    out = await graph.ainvoke({**clean_claim(), "amount": 11_000.0}, thread("bare"))
+    assert "police report" in out["__interrupt__"][0].value["why"]
+    out = await graph.ainvoke(Command(resume={"police_report": "PR-2041"}),
+                              thread("bare"))
+    assert (out["screening_basis"], out["decision"]) == (basis, decision)
+
+
+async def test_a_basis_the_terms_state_and_the_answer_lacks_is_malformed(
+        clock: Clock, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Read where the terms state it: a release that promises nothing owes nothing, and
+    one that promises it may not leave it out."""
+    without = Federation(A2APartners(risk=RiskPartner(now=clock)))
+    out = await (await without.graph()).ainvoke(SMALL, thread("old"))
+    assert out["decision"] == "paid" and "screening_basis" not in out
+    risk = RiskPartner(release="2027.02", terms=RISK_TERMS_2027_02, now=clock)
+    monkeypatch.setattr(risk.executor, "to_artifact",
+                        lambda out: {"fraud_score": out["fraud_score"]})
+    fed = Federation(A2APartners(risk=risk))
+    with pytest.raises(MalformedAnswer, match=r"lacks \['basis'\]"):
+        await (await fed.graph()).ainvoke(SMALL, thread("new"))

@@ -23,6 +23,12 @@ into = "fraud_score"
 type = "number"
 bounds = [0, 100]  # the referral threshold of 70 is written on this scale
 
+[reads.basis]  # v1.1: how Risk made this screening, read where its terms state it
+into = "screening_basis"
+type = "string"
+required = false  # Risk's releases before 2027.02 don't, and are still held to the rest
+choices = ["full", "without estimate history"]
+
 [slo]  # Chapter 17: the partner's promise, measured by Claims on the shared clock
 target = 0.95  # Risk promises 5 s at p95: 95 sends in 100 inside it
 seconds = 5.0

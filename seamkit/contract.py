@@ -47,8 +47,11 @@ class Field:
     unit: str = ""  # what a number counts, such as "claim currency"
 
     def satisfied_by(self, promised: "Field | None") -> bool:
-        """True if the partner's output gives what this read depends on."""
-        return (promised is not None and promised.required
+        """True if the partner's output gives what this read depends on. A read that is
+        not required (v1.1) lets the partner say nothing, and no more than that."""
+        if promised is None:
+            return not self.required
+        return (promised.required
                 and promised.type == self.type
                 and (self.bounds is None or promised.bounds == self.bounds)
                 and (not self.unit or promised.unit == self.unit))
