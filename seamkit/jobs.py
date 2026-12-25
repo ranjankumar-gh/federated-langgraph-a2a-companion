@@ -77,7 +77,7 @@ class OrderBook:
         return self.orders.get(key) != NOT_YET
 
     def undo(self, key: str, task_id: str) -> None:
-        """A compensation of this job is about to go out: from here on it may be undone."""
+        """A compensation of this job is about to go out: from now on it may be undone."""
         self.undone[key] = task_id
 
     def stands(self, key: str) -> None:

@@ -44,6 +44,7 @@ from seamkit.revocation import (
     revoked,
     sign_list,
 )
+from seamkit.runs import PLAIN_SESSION
 
 ISSUER = "meridian-idp"
 
@@ -316,9 +317,7 @@ class MeridianIssuer:
         if not session:
             raise DelegationRefused("claims", "this run carries no adjuster session")
         if not isinstance(session, Session) and run_value("checkpoint_ns") is not None:
-            raise DelegationRefused("claims", "the run carries its session as plain "
-                                    "text, which LangGraph copies into every "
-                                    "checkpoint: pass a Session")
+            raise DelegationRefused("claims", PLAIN_SESSION)
         root = self._roots.get(session)
         if root is None or root[0].expires - 60 <= self.now():
             root = self._roots[session] = self.exchange(session)

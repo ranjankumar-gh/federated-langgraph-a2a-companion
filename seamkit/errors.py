@@ -24,6 +24,11 @@ class TaskUnfinished(SeamError):
     """The partner returned a task still submitted or working: no answer yet."""
 
 
+class ThreadBusy(SeamError):
+    """Another run has the thread, and has had it for as long as a run waits. Nothing was
+    started: the same call can be made again."""
+
+
 class QuestionClosed(SeamError):
     """An answer came for a question that is no longer open: its task has ended, or the
     question was answered already. Nothing is done on such an answer."""

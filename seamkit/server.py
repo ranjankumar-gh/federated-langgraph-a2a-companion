@@ -629,7 +629,7 @@ class GraphExecutor(AgentExecutor):
 
     async def _take(self, context: RequestContext, updater: TaskUpdater,
                     opens: bool) -> tuple[Any, RunnableConfig] | None:
-        """What a message sets going on its task: the graph's input, or None if nothing."""
+        """What a message sets going on its task: the graph's input; None for nothing."""
         assert context.message and context.task_id and context.context_id
         # The caller's contextId is our thread_id. We minted it; the caller records it.
         call = context.call_context
