@@ -26,7 +26,7 @@ import hashlib
 import json
 import time
 
-from collections.abc import Callable, Mapping, MutableMapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Mapping, MutableMapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -260,6 +260,13 @@ class KeyedHandler(DefaultRequestHandler):
         if arrived is not None:
             signer.arrived[result.id] = arrived
         return signer.stamp(result)
+
+    async def on_message_send_stream(  # the card turns streaming off; one part, if on
+            self, params: SendMessageRequest,
+            context: ServerCallContext) -> AsyncGenerator[Event, None]:
+        data_of(params.message)
+        async for event in super().on_message_send_stream(params, context):
+            yield event
 
     async def on_get_task(self, params: GetTaskRequest,
                           context: ServerCallContext) -> Task | None:

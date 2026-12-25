@@ -371,6 +371,15 @@ def _replay(body: bytes, receive: Receive) -> Receive:
     return again
 
 
+def _object(body: bytes) -> dict[str, Any]:
+    """A request's JSON object; {} for anything else, which names no method."""
+    try:
+        read = json.loads(body)
+    except ValueError:
+        return {}
+    return read if isinstance(read, dict) else {}
+
+
 async def _answer(send: Send, status: int, payload: dict[str, Any]) -> None:
     body = json.dumps(payload).encode()
     await send({"type": "http.response.start", "status": status,
@@ -393,14 +402,30 @@ def data_of(message: A2AMessage) -> dict[str, Any]:
     return data[0]
 
 
+# Every method the guard has a check for, and the check it gets (v1.1). A method that is
+# not here is refused, whatever the server behind the guard would do with it.
+SENDS = frozenset({"SendMessage", "SendStreamingMessage"})  # the link's scope
+ON_A_TASK: Mapping[str, str] = {  # the task's own record; the field that names the task
+    "GetTask": "id", "CancelTask": "id", "SubscribeToTask": "id",
+    "CreateTaskPushNotificationConfig": "task_id",
+    "GetTaskPushNotificationConfig": "task_id",
+    "ListTaskPushNotificationConfigs": "task_id",
+    "DeleteTaskPushNotificationConfig": "task_id"}
+LISTS = "ListTasks"
+
+
+def _skill(message: A2AMessage) -> str:
+    return str(message.metadata["skill"]) if "skill" in message.metadata else ""
+
+
 def request_of(me: str, rpc: Mapping[str, Any]) -> Any:
     """A JSON-RPC body as the server behind the guard will read it (v1.1): the SDK's own
     message for the method, parsed the way its dispatcher does. A reading of the raw
     JSON would miss every other spelling the protocol allows, `task_id` for `taskId`."""
     method = str(rpc.get("method", ""))
-    model = JsonRpcDispatcher.METHOD_TO_MODEL.get(method)
-    if model is None:
-        raise DelegationRefused(me, f"no method {method or 'named'}")
+    if method not in SENDS and method not in ON_A_TASK and method != LISTS:
+        raise DelegationRefused(me, f"no check for method {method or 'none'}")
+    model = JsonRpcDispatcher.METHOD_TO_MODEL[method]
     try:
         return ParseDict(rpc.get("params", {}), model(), ignore_unknown_fields=True)
     except (ParseError, AttributeError, TypeError) as exc:
@@ -425,7 +450,7 @@ class Guard:
             await self.app(scope, receive, send)  # the card stays public
             return
         body = await _read_body(receive)
-        rpc = json.loads(body or b"{}")
+        rpc = _object(body)
         try:
             verified, claim = self.check(scope, rpc)
         except DelegationRefused as exc:
@@ -446,19 +471,21 @@ class Guard:
         chain = decode(headers.get(HEADER.encode(), b"").decode())
         verified = verify(chain, peer_of(scope), self.me, self.trusts, self.now())
         request, peer = request_of(self.me, rpc), peer_of(scope)
-        named = str(getattr(request, "id", ""))
+        method = rpc["method"]  # request_of read it: it has a check
+        named = str(getattr(request, ON_A_TASK.get(method, ""), ""))
         if self.revoked and (why := self.revoked(verified.chain, self.now())):
-            if self._cancels_own_task(scope, rpc, verified):  # the one exception
+            if method == "CancelTask" and self._cancels_own_task(  # the one exception
+                    named, verified, peer):
                 return verified, self._owned(named, verified, peer)
             raise DelegationRevoked(self.me, why)
-        if rpc.get("method") != "SendMessage":  # a read, a cancel: bound to the task
+        if method not in SENDS:  # a read, a cancel: bound to the task
             return verified, self._owned(named, verified, peer)
         message = request.message
         try:
             data = data_of(message)
         except InvalidParamsError as exc:
             raise DelegationRefused(self.me, exc.message) from exc
-        skill = str(message.metadata["skill"]) if "skill" in message.metadata else ""
+        skill = _skill(message)
         task_id = message.task_id
         claim = self._owned(task_id, verified, peer) if task_id else str(
             data.get("claim_id", ""))
@@ -471,17 +498,14 @@ class Guard:
                                                  f"for {claim}")
         return verified, claim
 
-    def _cancels_own_task(self, scope: Scope, rpc: Mapping[str, Any],
-                          verified: Verified) -> bool:
+    def _cancels_own_task(self, task_id: str, verified: Verified, peer: str) -> bool:
         """A cancel only reduces authority: allowed under a dead chain, narrowly.
 
         The task must be one this guard recorded, for the chain's person, and the call
         must come from the workload that sent it.
         """
-        task_id = str(rpc.get("params", {}).get("id", ""))
         subject, _ = self.tasks.get(task_id, ("", ""))
-        return (rpc.get("method") == "CancelTask" and subject == verified.subject
-                and self.holders.get(task_id) == peer_of(scope))
+        return subject == verified.subject and self.holders.get(task_id) == peer
 
     def _owned(self, task_id: str, verified: Verified, peer: str = "") -> str:
         """A task is readable only under a chain for its person and its claim.
@@ -523,10 +547,14 @@ class Guard:
 
     def _entry(self, scope: Scope, rpc: Mapping[str, Any], refused: str,
                verified: Verified | None = None) -> dict[str, Any]:
-        message = rpc.get("params", {}).get("message", {})
+        try:  # what a refused request asked for, if it can be read at all
+            asked = request_of(self.me, rpc)
+        except DelegationRefused:
+            asked = None
         chain = verified.chain if verified else _quiet_decode(scope)
         return {"method": rpc.get("method", ""), "peer": peer_of(scope),
-                "skill": message.get("metadata", {}).get("skill", ""),
+                "skill": _skill(asked.message) if rpc.get("method") in SENDS and asked
+                else "",
                 "chain": chain_id(chain) if chain else "",
                 "subject": chain[-1].subject if chain else "",
                 "path": tuple(link.issuer for link in chain), "refused": refused,
