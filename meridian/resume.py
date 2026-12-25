@@ -38,6 +38,7 @@ from seamkit.delegation import run_values
 import seamkit.ledger
 from seamkit.cards import card_digest
 from seamkit.errors import (
+    CardUntrusted,
     ContractBreach,
     DelegationRefused,
     DelegationRevoked,
@@ -143,7 +144,13 @@ class ResumeGate(FilteredNode):
         self.log(self._record("cancel", ())(task_id=task_id, state=outcome))
 
     async def _renew(self, task_id: str) -> None:
-        """A follow-up on the same task, sent under the run's chain, and waited for."""
+        """A follow-up on the same task, sent under the run's chain, and waited for.
+
+        It hands the partner fresh authority, so the card trust policy is asked first, as
+        before a send (v1.1). A cancel gives nothing, and asks nobody."""
+        if why := self.partner.refuses(self.seam.skill):
+            self.log(self._record("renew", ())(task_id=task_id, error="CardUntrusted"))
+            raise CardUntrusted(self.seam.name, why, task_id)
         task = await self._get(task_id)
         message = new_data_message({}, role=Role.ROLE_USER, task_id=task_id,
                                    context_id=task.context_id)

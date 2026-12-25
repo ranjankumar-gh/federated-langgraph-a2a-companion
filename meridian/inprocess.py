@@ -7,15 +7,16 @@ call.
 
 import operator
 from collections.abc import Awaitable, Mapping
-from typing import Annotated, Any, Protocol, TypedDict
+from typing import Annotated, Any, Protocol, TypedDict, cast
 
+from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
 from meridian.agents import WITHOUT_HISTORY, estimate_repair, pay, screen_fraud
-from seamkit.ingress import Provenance, merge_provenance, own
+from seamkit.ingress import Provenance, merge_provenance, own, sealed
 from seamkit.ledger import LedgerEntry, merge_ledger
 from seamkit.runs import saved_first
 
@@ -67,8 +68,33 @@ ClaimGraph = CompiledStateGraph[ClaimState, None, ClaimState, ClaimState]
 def claims_intake(state: ClaimState) -> ClaimState:
     if not state.get("provenance"):  # only as it arrives: a later step tags its own
         tags = {name: own() for name in ARRIVES if name in state}
-        return {**decided(state), "provenance": tags}
+    else:
+        tags = state["provenance"]
+    if new := sealed(state, tags):  # each tag, bound to the value it was given for
+        return {**decided(state), "provenance": new}
     return decided(state)
+
+
+async def tag_old_thread(graph: "CompiledStateGraph[Any, Any, Any, Any]",
+                         config: RunnableConfig) -> list[str]:
+    """Upgrading from code-v1.0: tag one claim in progress, and say which fields.
+
+    v1.0 wrote no tag for what a claim arrived with, and v1.1 sends nothing untagged. A
+    person runs this once for each open thread, and by that vouches that no partner's
+    text was written over those fields. No graph runs it: there a missing tag is a step's
+    mistake. The claim then goes on with `ainvoke(None, config)`, which asks any question
+    it was waiting on again.
+    """
+    saved = await graph.aget_state(config)
+    state = cast(ClaimState, saved.values)
+    tags = state.get("provenance", {})
+    old = {name: own() for name in ARRIVES if name in state and name not in tags}
+    if old:
+        update: ClaimState = {"provenance": sealed(state, old)}
+        if "claims_intake" in saved.next:  # its own step was still to come
+            update = {**decided(state), **update}
+        await graph.aupdate_state(config, update, as_node="claims_intake")
+    return list(old)
 
 
 def decided(state: ClaimState) -> ClaimState:

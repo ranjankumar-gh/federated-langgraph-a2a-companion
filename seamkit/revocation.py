@@ -240,15 +240,19 @@ def still_holds(verified: Verified, sources: Mapping[str, RevocationSource],
     return "ok"
 
 
-def checked(parent: Callable[[], Chain], check: RevocationCheck,
-            now: Callable[[], float]) -> Callable[[], Chain]:
+@dataclass(frozen=True)
+class checked:  # a class, so that whoever holds one can see that it checks (v1.1)
     """The onward act point: a run's chain is re-checked before a link is minted."""
-    def chain() -> Chain:
-        held = parent()
-        if why := check(held, now()):
+
+    parent: Callable[[], Chain]
+    check: RevocationCheck
+    now: Callable[[], float]
+
+    def __call__(self) -> Chain:
+        held = self.parent()
+        if why := self.check(held, self.now()):
             raise DelegationRevoked("", why)
         return held
-    return chain
 
 
 def as_dict(rl: RevocationList) -> dict[str, Any]:

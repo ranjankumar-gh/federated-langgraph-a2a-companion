@@ -22,6 +22,10 @@ cleaned, capped and admitted as text, and the tool shape hands a model values on
 partner's question and a refusal reason are cleaned and capped before a person or a
 log sees them.
 
+Since v1.1 a text over its cap refuses that one answer, and nothing more: it is no sign
+that the skill's other answers are wrong. The answer counts neither as clean nor as
+malformed. Every other malformed answer suspends the skill.
+
 Since Chapter 12, a send whose answer was lost is sent again under the same key, but
 only while the partner's terms honour that key and the seam's retry policy allows it.
 Otherwise the node looks the key up in the partner's task list, and adopts the task it
@@ -88,13 +92,14 @@ from seamkit.errors import (
 )
 from seamkit.ingress import (
     DETAIL_MAX_CHARS,
-    QUESTION_MAX_CHARS,
     IngressRule,
     Provenance,
     admit,
     egress,
     log_findings,
+    only_too_long,
     quote,
+    quote_question,
     tag,
     unfit_reply,
     withhold,
@@ -416,7 +421,8 @@ def question_of(task: Task) -> dict[str, Any]:
     capped, and marked as partner text: whoever shows it quotes it and follows no link.
     """
     parts = get_data_parts(task.status.message.parts)
-    asked = quote(parts[0], QUESTION_MAX_CHARS) if parts else {}
+    asked = quote_question(parts[0]) if parts else {}
+    asked.pop("task_id", None)  # the task is the one that asks, whatever it says (v1.1)
     # Chapter 10: the digest an approval of this question is bound to.
     digest = question_digest(parts[0]) if parts else ""
     return {"task_id": task.id, **asked, "partner_text": sorted(asked),
@@ -657,8 +663,12 @@ class RemoteAgentNode:
         """Refuse a job that was done and then undone; `task_id` asks of one task only."""
         undone = self.orders.undone.get(key, "")
         if undone and task_id in ("", undone):
-            raise JobUndone(self.seam.name, f"task {undone} did this job, and was then "
-                            "undone: a person raises `job` to order it again", undone)
+            how = ("was then undone" if key in self.orders.confirmed else
+                   "may or may not have been undone: a person looks at that task first")
+            raise JobUndone(self.seam.name, f"task {undone} did this job, and {how}. To "
+                            "order it again, a person raises `job` on a new thread. That "
+                            "orders every step of the claim again, so none may still "
+                            "stand, a payment least of all", undone)
 
     def same_request(self, task: Task, sending: Mapping[str, Any]) -> Task:
         """The task a key opened, if it was opened for what this claim asks now."""
@@ -721,7 +731,8 @@ class RemoteAgentNode:
         if state in NOTHING_DONE:
             return task
         raise MadeByAnother(self.seam.name, "the job was already ordered under another "
-                            f"person: task {task.id} is {state}", task.id)
+                            f"person: task {task.id} is {state}. A person looks at "
+                            "it, or raises `job` on a new thread", task.id)
 
     async def tasks(self) -> list[Task]:
         """Every task the partner lists for this caller, page by page: one record."""
@@ -801,7 +812,7 @@ class RemoteAgentNode:
         for artifact in task.artifacts:
             for part in get_data_parts(artifact.parts):
                 answer.update(part)
-        missing = [key for key in self.seam.receives if key not in answer]
+        missing = [key for key in self._due() if key not in answer]
         wrong = ([f"artifact lacks {missing}"] if missing
                  else violations(answer, self.seam.shapes))  # the contract's shapes
         if wrong:  # the trust gradient's evidence: a malformed answer counts at once,
@@ -810,19 +821,31 @@ class RemoteAgentNode:
         if over := self.partner and self.partner.over_ceiling(self.seam.skill, answer):
             raise CardUntrusted(self.seam.name, over, task.id)
         # The field map: only the keys this seam names reach state, under our names.
-        mapped = {ours: answer[theirs] for theirs, ours in self.seam.receives.items()}
+        mapped = {ours: answer[theirs] for theirs, ours in self.seam.receives.items()
+                  if theirs in answer}
         if self.seam.rules is None:  # a seam with no ingress filter (before Chapter 8)
             self._observe(task.id, clean=True)
             return mapped
         try:
             admitted = admit(mapped, self.seam.rules, self.seam.name, task.id,
                              self.partner.release if self.partner else "")
-        except MalformedAnswer:  # a refused field is a malformed answer: it counts
-            self._observe(task.id, clean=False)
+        except MalformedAnswer:  # a refused field is a malformed answer: it counts,
+            if not only_too_long(mapped, self.seam.rules):  # unless a text was too long
+                self._observe(task.id, clean=False)
             raise
         self._observe(task.id, clean=True)
         log_findings(self.seam.name, task.id, admitted.findings)
         return admitted.update  # the tags go beside it, never inside it
+
+    def _due(self) -> list[str]:
+        """The keys an answer must have: all the seam reads, less those it reads only
+        where the partner's terms state them, if these don't (v1.1)."""
+        terms = self.partner.terms[0] if self.partner and self.partner.terms else None
+        skill = terms.skills.get(self.seam.skill) if terms else None
+        stated = {f.name for f in skill.outputs} if skill else set()
+        shapes = self.seam.shapes
+        return [key for key in self.seam.receives
+                if key in stated or key not in shapes or shapes[key].required]
 
     def _observe(self, task_id: str, clean: bool) -> None:
         if self.partner is None:  # a node built only to map an answer
@@ -906,9 +929,7 @@ class RemoteAgentNode:
             except (DelegationRefused, PartnerRejected) as exc:
                 # Refused here, or at the partner's door (a 403): no task was opened.
                 # A refusal by the partner's handler may be about a task that was.
-                if key and self.seam.commits and (
-                        isinstance(exc, DelegationRefused)
-                        or isinstance(exc.__cause__, A2AClientError)):
+                if key and self.seam.commits and unsent(exc):
                     self.orders.never_left(key)
                 raise
 
@@ -969,11 +990,12 @@ class RemoteAgentNode:
         for artifact in task.artifacts:
             for part in get_data_parts(artifact.parts):
                 answer.update(part)
-        missing = [k for k in self.seam.receives if k not in answer]
+        missing = [k for k in self._due() if k not in answer]
         if wrong := ([f"artifact lacks {missing}"] if missing
                      else violations(answer, self.seam.shapes)):
             raise MalformedAnswer(self.seam.name, "; ".join(wrong), task.id)
-        mapped = {ours: answer[theirs] for theirs, ours in self.seam.receives.items()}
+        mapped = {ours: answer[theirs] for theirs, ours in self.seam.receives.items()
+                  if theirs in answer}
         if self.seam.rules is None:
             return mapped, {}
         admitted = admit(mapped, self.seam.rules, self.seam.name, task.id,
@@ -1033,6 +1055,17 @@ class RemoteAgentNode:
                                   trace_id=current_trace_id(), **result)
 
         return finish
+
+
+def unsent(exc: SeamError) -> bool:
+    """Was the send refused on our side, or at the partner's door (a 403), before
+    anything was done with it? An error that names a task came later."""
+    if exc.task_id:
+        return False
+    if isinstance(exc, PartnerRejected):
+        return isinstance(exc.__cause__, A2AClientError)
+    return isinstance(exc, (CardUntrusted, ContractBreach, BehaviourDrift, BudgetSpent,
+                            BreakerOpen, UntrustedEgress, DelegationRefused))
 
 
 def sent_at(entry: LedgerEntry, timeout: float) -> float:

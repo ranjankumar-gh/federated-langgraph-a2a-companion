@@ -37,6 +37,7 @@ class TrackRecord:
     """What the caller observed of one skill under one card digest, by task id.
 
     Task ids, not counts: re-reading a task Claims already saw is not a second answer.
+    An answer refused only because a text in it was too long is in neither (v1.1).
     """
 
     clean: set[str] = field(default_factory=set)

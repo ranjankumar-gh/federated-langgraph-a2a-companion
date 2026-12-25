@@ -52,12 +52,15 @@ class PartnerRejected(SeamError):
 
 class MadeByAnother(SeamError):
     """The job was ordered already, under another person, whose task this one may not
-    read. The error names the task: a person looks at it, or raises the claim's `job`."""
+    read. The error names the task: a person looks at it, or raises the claim's `job`,
+    on a new thread: one that has an entry for the job goes on with that one."""
 
 
 class JobUndone(SeamError):
-    """The job was done, and a compensation undid it. It is not done any more, and it is
-    not ordered again by itself: a person raises the claim's `job` for that."""
+    """The job was done, and a compensation undid it, or may have: the error says which.
+    It is not taken for done, and it is not ordered again by itself: a person raises the
+    claim's `job` for that, on a new thread, once every step of the claim is known to be
+    undone. `job` orders them all again, a payment that still stands included."""
 
 
 class MalformedAnswer(SeamError):

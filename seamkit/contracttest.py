@@ -85,7 +85,7 @@ def suite(expects: Expectations,
     A scripted answer is a guess, so it is never asserted against the partner; it is
     on the list of questions to ask the partner instead (`unconfirmed`).
     """
-    reads = {k: _plain(f) for k, f in expects.reads.items()}
+    reads = {k: _plain(f) for k, f in expects.reads.items() if f.required}
     tests = []
     for recording in recordings:
         for ex in recording.exchanges:

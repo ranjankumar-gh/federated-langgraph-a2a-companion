@@ -14,6 +14,7 @@ Nothing in this module knows about Meridian: the rules come from the caller's
 expectations, the classes from the caller's crossing policy.
 """
 
+import hashlib
 import json
 import logging
 import re
@@ -32,6 +33,7 @@ Kind = Literal["value", "text"]
 
 DEFAULT_MAX_CHARS = 2_000  # a text field the expectations do not cap
 QUESTION_MAX_CHARS = 500  # a partner's input-required question, before a person sees it
+QUESTION_MAX_TOTAL = 4_000  # and all its fields together, their names included
 DETAIL_MAX_CHARS = 200  # a refusal reason, before it reaches a log or a model
 CLOSED_TYPES = frozenset({"number", "integer", "boolean"})
 
@@ -61,12 +63,28 @@ class Provenance(TypedDict):
     # Chapter 15: the golden task a canary answer was sent for; such an answer is
     # judged, kept for audit, and never written to claim state
     canary: NotRequired[str]
+    # v1.1: the digest of the value the tag was given for. A later step that writes over
+    # the value and leaves the tag is found out by it
+    digest: NotRequired[str]
 
 
 def merge_provenance(current: Mapping[str, Provenance],
                      update: Mapping[str, Provenance]) -> dict[str, Provenance]:
     """The ClaimState.provenance reducer: a field's latest write brings its tag."""
     return {**current, **update}
+
+
+def value_digest(value: Any) -> str:
+    raw = json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
+    return "sha256:" + hashlib.sha256(raw.encode()).hexdigest()
+
+
+def sealed(state: Mapping[str, Any],
+           tags: Mapping[str, Provenance]) -> dict[str, Provenance]:
+    """The tags that name no value yet, each with the digest of its field's (v1.1). A hub
+    asks after every step, so a tag is bound to what the step that gave it wrote."""
+    return {name: Provenance(**{**tag, "digest": value_digest(state[name])})
+            for name, tag in tags.items() if "digest" not in tag and name in state}
 
 
 @dataclass(frozen=True)
@@ -134,6 +152,18 @@ def admit(answer: Mapping[str, Any], rules: Mapping[str, IngressRule], seam: str
     return Admitted(update, tags, findings)
 
 
+def only_too_long(answer: Mapping[str, Any], rules: Mapping[str, IngressRule]) -> bool:
+    """Is the length of its text the one thing wrong with an answer `admit` refused? Text
+    is refused for nothing else, so the rest of the answer is held to its rules alone."""
+    rest = {name: value for name, value in answer.items()
+            if name in rules and rules[name].kind == "value"}
+    try:
+        admit(rest, rules, "", "", "")
+    except MalformedAnswer:
+        return False
+    return True
+
+
 def own() -> Provenance:
     """The tag of a field the caller holds itself: no partner's answer wrote it."""
     return Provenance(seam="", task_id="", release="", kind="value", derived_from=[])
@@ -153,7 +183,8 @@ def closed_value(rule: IngressRule, value: Any, seam: str, task_id: str,
             raise MalformedAnswer(seam, f"{rule.field} is not a list of rows", task_id)
         extra = sorted({k for row in value for k in row} - set(rule.items))
         if extra:
-            findings.append(f"{rule.field}: dropped {', '.join(extra)} from its rows")
+            names = quote(", ".join(extra), DETAIL_MAX_CHARS)  # the partner's own words
+            findings.append(f"{rule.field}: dropped {names} from its rows")
         return [{k: closed_value(r, row[k], seam, task_id, findings)
                  for k, r in rule.items.items() if k in row} for row in value]
     if isinstance(value, str):
@@ -197,10 +228,26 @@ def quote(value: Any, limit: int) -> Any:
     if isinstance(text, str):
         return text if len(text) <= limit else text[:limit] + " [cut]"
     if isinstance(text, dict):
-        return {k: quote(v, limit) for k, v in text.items()}
+        return {quote(k, limit): quote(v, limit) for k, v in text.items()}
     if isinstance(text, list):
         return [quote(v, limit) for v in text]
     return text
+
+
+def quote_question(question: Mapping[str, Any]) -> dict[str, Any]:
+    """A partner's question for a person: each name and value quoted, up to a total. If
+    some of it is left out, `cut` says how many fields (v1.1)."""
+    shown: dict[str, Any] = {}
+    room = QUESTION_MAX_TOTAL
+    for name, value in question.items():
+        name, value = quote(name, QUESTION_MAX_CHARS), quote(value, QUESTION_MAX_CHARS)
+        room -= chars(name) + chars(value)
+        if room < 0:
+            break
+        shown.setdefault(name, value)
+    if left := len(question) - len(shown):
+        shown["cut"] = left
+    return shown
 
 
 # The alarm, never the gate ---------------------------------------------------------------
@@ -261,7 +308,8 @@ def egress(data: Mapping[str, Any], provenance: Mapping[str, Provenance], owner:
     """Refuse a send carrying partner text, or a class `owner` may not hold.
 
     A field's classes are its own and those of everything it was derived from. No tag
-    means "don't send" (v1.1): a step that forgot one looks like a field of our own.
+    means "don't send" (v1.1): a step that forgot one looks like a field of our own. So
+    does one that wrote over a tagged field, but the tag's digest is not its value's.
     """
     allowed = policy.allowed.get(owner, frozenset())
     found: list[str] = []
@@ -270,6 +318,8 @@ def egress(data: Mapping[str, Any], provenance: Mapping[str, Provenance], owner:
         if tag is None:
             found.append(f"{name} has no tag")
             continue
+        if tag.get("digest", now := value_digest(data[name])) != now:
+            found.append(f"{name} was written over after it was tagged")
         if tag["kind"] == "text":
             found.append(f"{name} carries partner text"
                          + (f" from {tag['seam']}" if tag["seam"] else ""))
@@ -323,5 +373,6 @@ def _shape(spec: Mapping[str, Any]) -> "Field":
 
 __all__ = ["Admitted", "IngressRule", "Kind", "Provenance", "UntrustedEgress", "admit",
            "clean", "derive", "egress", "log_findings", "merge_provenance",
-           "own", "quote", "replies_of", "rule_for", "rules_of", "signals", "tag", "unfit_reply",
-           "withhold"]
+           "only_too_long", "own", "quote", "quote_question", "replies_of", "rule_for",
+           "rules_of", "sealed", "signals", "tag", "unfit_reply",
+           "value_digest", "withhold"]

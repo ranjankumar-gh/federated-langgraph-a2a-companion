@@ -271,7 +271,7 @@ async def assemble(clock: Clock, hub: bool = False) -> Assembled:
     risk_gw = Gateway(risk_cfg, Runtime(
         KEYS["risk"], "risk", checked(inbound_chain, checker(lists), clock),
         lambda: chain_id(inbound_chain()), MERIDIAN_TRUST, MERIDIAN_POLICY, keys,
-        risk_secret, RATES, risk_log, CostLedger(), risk_records.append, rechecks=True,
+        risk_secret, RATES, risk_log, CostLedger(), risk_records.append,
         trusts=MERIDIAN_TRUSTS, revoked=checker(lists), now=clock))
     risk.app = risk_gw.inbound(risk.card, risk.executor, meter=risk.meter)
 

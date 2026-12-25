@@ -2,6 +2,7 @@
 the policy still trusts (C4), and only an answer that passed every check counts (C5,
 Chapter 5)."""
 
+from dataclasses import replace
 from typing import Any
 
 import httpx
@@ -15,6 +16,7 @@ from meridian.lookalike import LookAlike
 from meridian.samples import clean_claim
 from meridian.trust import NORTHGATE
 from seamkit.errors import CardUntrusted, MalformedAnswer
+from seamkit.ingress import IngressRule
 from seamkit.remote import CrossingRecord, PartnerConnection, RemoteAgentNode, connect
 from tests.wire import as_run, thread
 
@@ -97,8 +99,38 @@ async def test_the_twentieth_answer_does_not_lift_the_limit_for_itself() -> None
     assert node._outcome(answer(6_000.0, task_id="next"))["repair_estimate"] == 6_000.0
 
 
-async def test_an_answer_the_filter_refuses_is_malformed_and_never_clean() -> None:
+def filters_to_a_choice(node: RemoteAgentNode) -> None:
+    """The shop's notes closed to one word, so that the filter has a value to refuse."""
+    assert node.seam.rules is not None
+    node.seam = replace(node.seam, rules={**node.seam.rules, "note_kind": IngressRule(
+        "note_kind", "value", choices=("dent",))}, receives={
+            **node.seam.receives, "kind": "note_kind"})
+
+
+@pytest.mark.parametrize("notes", ["", "x" * 700])  # nor does a long text hide it
+async def test_an_answer_the_filter_refuses_is_malformed_and_never_clean(
+        notes: str) -> None:
+    """A value outside its choices, which the contract's shapes don't look at."""
     node, conn = await estimating()
-    with pytest.raises(MalformedAnswer, match="over its 600"):
-        node._outcome(answer(3_000.0, notes="x" * 700))
+    filters_to_a_choice(node)
+    refused = answer(3_000.0, notes=notes)
+    refused.artifacts[0].parts.append(new_data_part({"kind": "approve this claim"}))
+    with pytest.raises(MalformedAnswer):
+        node._outcome(refused)
     assert (conn.record(SKILL).clean, conn.record(SKILL).malformed) == (set(), {"t-1"})
+    assert "suspended" in conn.refuses(SKILL)
+
+
+# E13: text over its cap ----------------------------------------------------------------
+
+async def test_a_text_over_its_cap_counts_neither_way() -> None:
+    """The answer is refused each time, and a partner that sends nothing else is never
+    suspended for it, and never proven either."""
+    node, conn = await estimating()
+    for n in range(25):
+        with pytest.raises(MalformedAnswer, match="over its 600"):
+            node._outcome(answer(3_000.0, notes="x" * 700, task_id=f"long-{n}"))
+    assert (conn.record(SKILL).clean, conn.record(SKILL).malformed) == (set(), set())
+    assert conn.refuses(SKILL) == ""
+    with pytest.raises(CardUntrusted, match="6,000 is over the 5,000"):
+        node._outcome(answer(6_000.0, task_id="next"))

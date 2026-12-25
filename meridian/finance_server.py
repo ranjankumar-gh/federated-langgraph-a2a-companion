@@ -42,6 +42,7 @@ from typing import Any, TypedDict, cast
 
 import httpx
 
+from a2a.server.context import ServerCallContext
 from a2a.helpers import new_data_part, new_task_from_user_message
 from a2a.server.agent_execution import RequestContext
 from a2a.server.events import EventQueue
@@ -191,11 +192,13 @@ class PaymentsExecutor(GraphExecutor):
                  voids: Callable[[Mapping[str, Any]], dict[str, Any] | str],
                  made: Callable[[str], dict[str, Any] | None],
                  called_off: Callable[[str], bool],
+                 lost: Callable[[str], bool],
                  **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.voids = voids
         self.made = made  # task -> the answer its payment gives, or None: none was made
         self.called_off = called_off  # and nothing may be paid on it any more
+        self.lost = lost  # it was saved as ended once: a restore took it, not a failed save
 
     async def execute(self, context: RequestContext, queue: EventQueue) -> None:
         message = context.message
@@ -226,6 +229,26 @@ class PaymentsExecutor(GraphExecutor):
             logger.exception("task %s failed after its payment", updater.task_id)
             await updater.add_artifact([new_data_part(answer)], name=self.name)
             await updater.complete()
+
+    async def rebuilt(self, task_id: str, message: Message,
+                      call: ServerCallContext) -> Task | None:
+        """A payment left and its task could not be saved: the payments log answers."""
+        async with self.turn(task_id):
+            if task := await self.store.get(task_id, call):  # another repeat was first
+                return task
+            answer = self.made(task_id)
+            if answer is None or self.lost(task_id):
+                return None
+            asked = Message()
+            asked.CopyFrom(message)
+            asked.task_id = task_id
+            asked.context_id = asked.context_id or str(uuid.uuid4())
+            task = new_task_from_user_message(asked)
+            task.artifacts.append(Artifact(artifact_id=str(uuid.uuid4()), name=self.name,
+                                           parts=[new_data_part(answer)]))
+            task.status.state = TaskState.TASK_STATE_COMPLETED
+            await self.store.save(task, call)
+            return task
 
     def done(self, task_id: str) -> bool:
         return (super().done(task_id) or self.made(task_id) is not None
@@ -309,7 +332,8 @@ class FinancePartner:
             to_artifact=self._paid,
             store=self.tasks,
             own="finance" if self.addressed else "", now=self.now, voids=self._void,
-            made=self._made, called_off=self._called_off)
+            made=self._made, called_off=self._called_off,
+            lost=self.tasks.ended.__contains__)
         # One push config store across releases, like the task store; the inbox rings
         # through the same sender, because a write from outside a request pushes nothing
         self.pushing = push_sender(self.push, PUSH_ADDRESSES) if self.push else None

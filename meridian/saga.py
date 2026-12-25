@@ -41,12 +41,12 @@ from meridian.federated import (
 )
 from meridian.finance_server import FINANCE_URL
 from meridian.identity import CLAIMS_ISSUER, KEYS, MeridianIssuer
-from meridian.inprocess import ClaimState, Node, claims_intake
+from meridian.inprocess import ARRIVES, ClaimState, Node, claims_intake
 from meridian.review import Reader, keyword_reader, reviewer
 from meridian.trust import SAGA_TRUST
 from northgate.server import NORTHGATE_URL
 from seamkit.contract import Expectations, load_expectations, seam_spec
-from seamkit.delegation import Grant, chain_id
+from seamkit.delegation import Grant, chain_id, run_value
 from seamkit.errors import (
     DelegationRevoked,
     PartnerFailed,
@@ -54,9 +54,12 @@ from seamkit.errors import (
     SeamError,
     WaitExpired,
 )
+from seamkit.ingress import own
+from seamkit.jobs import OrderBook
 from seamkit.ledger import LedgerEntry, follow_on
 from seamkit.reconcile import Finding, log_finding
 from seamkit.remote import (
+    NOTHING_DONE,
     CrossingRecord,
     PartnerConnection,
     RemoteAgentNode,
@@ -111,7 +114,8 @@ class SagaState(ClaimState, total=False):
 
 SagaGraph = Any  # a compiled StateGraph over SagaState
 
-# A forward step that ends like this will never commit: the saga aborts.
+# A forward step that ends like this will never commit: the saga aborts, unless the step
+# may have been made all the same (Aborts.may_stand).
 ABORTS: tuple[type[SeamError], ...] = (PartnerFailed, PartnerRejected, WaitExpired,
                                        DelegationRevoked)
 
@@ -119,17 +123,42 @@ ABORTS: tuple[type[SeamError], ...] = (PartnerFailed, PartnerRejected, WaitExpir
 @dataclass
 class Aborts:
     """A forward step whose task ended without committing sends the claim to people,
-    after the compensator has undone the steps before it."""
+    after the compensator has undone the steps before it.
+
+    An error is not always such an end: the partner may have made the payment already, or
+    may not show this person the task. Then nothing is undone, a person hears of it, and
+    the run ends with the error (v1.1)."""
 
     node: Node
+    log: Callable[[Finding], None] = log_finding
 
     async def __call__(self, state: SagaState) -> Mapping[str, Any]:
         try:
             result = self.node(state)
             return await result if isinstance(result, Awaitable) else result
         except ABORTS as exc:
+            if entry := self.may_stand(state, exc):
+                self.log(Finding(
+                    exc.seam, "open", entry["idempotency_key"],
+                    exc.task_id or entry["task_id"], str(run_value("thread_id") or ""),
+                    entry["seen_at"], entry["authority"], entry["partner_release"],
+                    f"may be done, so nothing was undone: {type(exc).__name__}: "
+                    f"{exc.detail}"))
+                raise
             return {"decision": "refer",
                     "aborted": f"{exc.seam}: {type(exc).__name__}: {exc.detail}"}
+
+    def may_stand(self, state: SagaState, exc: SeamError) -> LedgerEntry | None:
+        """The step's entry, if its order may have left and nobody has said that the
+        task is over. The gate's two errors come after it asked for a cancel."""
+        node = getattr(self.node, "node", self.node)  # a contained seam's own node
+        if (isinstance(exc, WaitExpired | DelegationRevoked)
+                or not isinstance(node, RemoteAgentNode) or not node.seam.commits):
+            return None
+        entry = state.get("ledger", {}).get(node.seam.name)
+        if entry is None or entry["state"] in NOTHING_DONE:
+            return None
+        return entry if node.orders.may_have_left(entry["idempotency_key"]) else None
 
 
 def saga_apps(partners: A2APartners) -> dict[str, tuple[str, ASGIApp]]:
@@ -189,7 +218,8 @@ def build_saga_graph(workers: Mapping[str, Node], undo: Compensator | None,
     """Chapter 1's hub and spokes, with the compensator. `undo=None` is the incident's
     graph: it refers a reversed claim and ends, and undoes nothing. `schema` is a
     later chapter's state, which adds fields to SagaState."""
-    steps = {name: Aborts(node) for name, node in workers.items()}
+    log = undo.log if undo else log_finding
+    steps = {name: Aborts(node, log) for name, node in workers.items()}
 
     def next_step(state: SagaState) -> str:
         ledger, done = state.get("ledger", {}), state.get("completed", [])
@@ -226,10 +256,12 @@ async def build_saga(partners: A2APartners,
                      findings: Callable[[Finding], None] = log_finding,
                      reader: Reader = keyword_reader,
                      undoes: bool = True,
+                     orders: OrderBook | None = None,
                      ) -> tuple[SagaGraph, dict[str, RemoteAgentNode], Compensator]:
-    """Connect every seam, and build the claim graph with its compensator."""
+    """Connect every seam, and build the claim graph with its compensator. `orders` is
+    the process's book of what it has ordered; a server keeps it in a file."""
     connections, undo = await connect_saga(saga_apps(partners), http, issuer)
-    nodes = a2a_workers(connections, log, SAGA_SEAMS, issuer)
+    nodes = a2a_workers(connections, log, SAGA_SEAMS, issuer, orders=orders)
     undoer = compensator(undo, log, issuer, findings, forward=nodes)
     workers = with_review(cast(Mapping[str, Node], nodes), reviewer(reader))
     return (build_saga_graph(workers, undoer if undoes else None, checkpointer),
@@ -246,8 +278,10 @@ async def reopen(graph: SagaGraph, config: RunnableConfig,
     snapshot = await graph.aget_state(config)
     ledger: Mapping[str, LedgerEntry] = snapshot.values["ledger"]
     again = follow_on(ledger["fraud_screening"])
+    # The corrected facts are Claims' own, and tagged anew: a tag is for one value (v1.1)
+    tags = {name: own() for name in changed if name in ARRIVES}
     out: dict[str, Any] = await graph.ainvoke(
-        {**changed, "ledger": {"fraud_screening": again}}, config)
+        {**changed, "ledger": {"fraud_screening": again}, "provenance": tags}, config)
     return out
 
 

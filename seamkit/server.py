@@ -327,6 +327,9 @@ class Countersigner:
         self.arrived.clear()
 
 
+LET_GO = 30.0  # seconds a repeat waits for the first send's run: ours, not a measurement
+
+
 class KeyedHandler(DefaultRequestHandler):
     """The partner's half of a key: a repeat inside the window gets the first task.
 
@@ -447,9 +450,15 @@ class KeyedHandler(DefaultRequestHandler):
                 task = await self.task_store.get(kept.task, context)
                 if isinstance(task, Task):
                     return apply_history_length(task, params.configuration)
+                if not self._begun(kept.task) and not await self._let_go(kept.task):
+                    continue  # its first save failed, and its run went on
                 if index not in self.opening:  # no other repeat got here first
                     break
             if self._begun(kept.task):
+                executor = self.agent_executor
+                if isinstance(executor, GraphExecutor) and (
+                        made := await executor.rebuilt(kept.task, message, context)):
+                    return apply_history_length(made, params.configuration)
                 raise InvalidParamsError(message="key names a task no longer held")
         else:
             kept = Kept(asked, self.now(), str(uuid.uuid4()))
@@ -466,6 +475,17 @@ class KeyedHandler(DefaultRequestHandler):
             raise  # after that the key still names the task, whatever became of it
         finally:
             self.opening.pop(index).set()
+
+    async def _let_go(self, task_id: str) -> bool:
+        """Has the SDK let the task go? If not, wait until it has, and say no: what was
+        read before the wait is old. A caller is not kept waiting for ever."""
+        if await self._active_task_registry.get(task_id) is None:
+            return True
+        for _ in range(int(LET_GO / 0.01)):
+            await asyncio.sleep(0.01)
+            if await self._active_task_registry.get(task_id) is None:
+                return False
+        raise InvalidParamsError(message="key names a task still being worked on")
 
     def _begun(self, task_id: str) -> bool:
         """Did any work come of this task? The executor's own log says, whatever the
@@ -738,6 +758,12 @@ class GraphExecutor(AgentExecutor):
     def done(self, task_id: str) -> bool:
         """Is the task's work done, so that nothing is left to cancel?"""
         return task_id in self.ended
+
+    async def rebuilt(self, task_id: str, message: Message,
+                      call: ServerCallContext) -> Task | None:
+        """The answer of a task whose work is done and that was never saved, for a
+        partner whose own log can say what it was. None: it is lost, and refused."""
+        return None
 
     def close(self, task_id: str) -> None:
         """The task has ended: nobody is asked any more, and a kept answer is dropped."""
