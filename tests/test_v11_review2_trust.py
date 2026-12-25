@@ -81,3 +81,19 @@ async def test_a_suspended_forward_skill_does_not_stop_its_undo(clock: Clock) ->
     saga.nodes[BOOKING].partner.record("book_repair").malformed.add("another")
     out = await reopen(graph, thread("one"), prior_claims=3)
     assert (out["undone"][PAY], out["undone"][BOOKING]) == ("compensated",) * 2
+
+
+async def test_a_suspended_skill_is_given_no_fresh_authority(clock: Clock) -> None:
+    """Finance waits on a fresh chain to use its approver's yes. pay_claim is suspended
+    meanwhile. The gate renews before the node asks the trust policy: Finance pays on
+    authority a suspended skill was handed, and the claim does not record it."""
+    meridian = Meridian(clock)
+    graph = await meridian.graph()
+    await meridian.approve_at_claims(graph, "r")
+    [task_id] = meridian.payment_tasks()
+    clock.advance(20 * 60)  # her chain has run out
+    assert await meridian.finance.approve(task_id, FA_12) != "ok"
+    with pytest.raises(SeamError):  # recorded: Finance needs a chain
+        meridian.connections[PAY].record("pay_claim").malformed.add("another")
+        await graph.ainvoke(None, thread("r"))
+    assert meridian.finance.paid == []
