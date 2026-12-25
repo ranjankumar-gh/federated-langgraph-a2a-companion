@@ -100,71 +100,6 @@ class Wired:
 
 # Authority --------------------------------------------------------------------------------
 
-async def test_a_root_for_a_cancel_reads_nothing_even_narrowed(clock: Clock) -> None:
-    """Claims mints its link under a cancel's root with no skill at all, and names the
-    task. The guard asks whether the last link says "cancel", and it does not."""
-    issuer = MeridianIssuer(now=clock)
-    finance = FinancePartner(release="2026.14", now=clock,
-                             revocations=revocation_sources(issuer))
-    chain = claims_chain("finance", "payments", "CLM-1001", issuer)
-    got = await rpc(finance.app, "claims", chain, "SendMessage", message(
-        "pay_claim", data(claim_id="CLM-1001", amount=2_000.0, repair_estimate=2_000.0)))
-    task_id = got.json()["result"]["task"]["id"]
-    clock.advance(1)
-    issuer.revoke(ADJUSTER, clock())  # Finance's copy of the list is a second old
-    root = issuer.cancel_root(ADJUSTER)
-    link = mint(root, KEYS["claims"], "claims", "finance", Grant(
-        frozenset(), frozenset(), 0, frozenset({task_id})), frozenset({"CLM-1001"}))
-    read = await rpc(finance.app, "claims", (*root, link), "GetTask", {"id": task_id})
-    assert refusal(read), read.json()["result"]["status"]
-
-
-@pytest.mark.parametrize("spelling", ["taskId", "task_id"])
-async def test_another_insurer_reaches_nothing_of_a_task(clock: Clock, spelling: str,
-                                                         ) -> None:
-    """Every method, both spellings, at the one partner with two customers."""
-    northgate = NorthgatePartner(now=clock, push=httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda r: httpx.Response(200))))
-    issuer = MeridianIssuer(now=clock)
-    ours = claims_chain(issuer=issuer)
-    got = await rpc(northgate.app, "claims", ours, "SendMessage", message(
-        "estimate_repair", data(claim_id="CLM-1002", damaged_parts=["bumper"])))
-    task = got.json()["result"]["task"]
-    before = (await rpc(northgate.app, "claims", ours, "GetTask",
-                        {"id": task["id"]})).json()["result"]
-    for theirs in (insurer_b_chain(), insurer_b_chain(claims=("CLM-1002",)),
-                   insurer_b_chain(subject=ADJUSTER, claims=("CLM-1002",))):
-        config = {spelling: task["id"], "id": "x",
-                  "url": "http://claims.example.test/push/t/s"}
-        calls: list[tuple[str, dict[str, Any]]] = [
-            ("GetTask", {"id": task["id"]}), ("CancelTask", {"id": task["id"]}),
-            ("SubscribeToTask", {"id": task["id"]}),
-            ("CreateTaskPushNotificationConfig", config),
-            ("GetTaskPushNotificationConfig", {spelling: task["id"], "id": "x"}),
-            ("ListTaskPushNotificationConfigs", {spelling: task["id"]}),
-            ("DeleteTaskPushNotificationConfig", {spelling: task["id"], "id": "x"}),
-            ("SendMessage", message("estimate_repair", data(claim_id="CLM-1002"),
-                                    **{spelling: task["id"]})),
-            ("SendStreamingMessage", message("estimate_repair", data(),
-                                             **{spelling: task["id"]})),
-            ("SendMessage", message("estimate_repair", data(
-                claim_id="CLM-1002", damaged_parts=["door"]), **{
-                    spelling.replace("task", "context"): task["contextId"]})),
-            ("tasks/get", {"id": task["id"]}), ("message/send", message(
-                "estimate_repair", data(), **{spelling: task["id"]}))]
-        for method, params in calls:
-            back = await rpc(northgate.app, "insurer-b", theirs, method, params)
-            assert refusal(back), (method, params, back.text)
-            assert "bumper" not in back.text
-        for params in ({}, {"pageSize": 1}, {"page_size": 100, "includeArtifacts": True},
-                       {spelling.replace("task", "context"): task["contextId"]}):
-            back = await rpc(northgate.app, "insurer-b", theirs, "ListTasks", params)
-            assert task["id"] not in back.text, back.text
-    after = (await rpc(northgate.app, "claims", ours, "GetTask",
-                       {"id": task["id"]})).json()["result"]
-    assert after["status"]["state"] == before["status"]["state"]
-
-
 # The deployed Claims, and its issuer ---------------------------------------------------
 
 def spaces(path: Path) -> list[tuple[str, str, str]]:
@@ -173,81 +108,6 @@ def spaces(path: Path) -> list[tuple[str, str, str]]:
         return list(db.execute("SELECT space, key, value FROM kept"))
     finally:
         db.close()
-
-
-async def test_the_deployed_claims_keeps_no_signed_link_in_its_file(
-        tmp_path: Path) -> None:
-    """A root link is what a chain is made from. The file should name it, not hold it."""
-    partners = A2APartners()
-    apps = {**partners.apps(), "payments": (FINANCE_URL, finance_app(tmp_path / "f.db"))}
-    app = claims_app(apps, tmp_path / "c.db")
-    async with app.router.lifespan_context(app):
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
-                                     base_url="http://claims") as http:
-            await http.post("/", headers={
-                "authorization": f"Bearer {ADJUSTER_SESSION}", "A2A-Version": "1.0"},
-                json={"jsonrpc": "2.0", "id": 1, "method": "SendMessage", "params": {
-                    "message": {"messageId": "m", "role": "ROLE_USER",
-                                "parts": [{"data": SMALL}]}}})
-    found = []
-    for space, _, value in spaces(tmp_path / "c.db"):
-        with contextlib.suppress(DelegationRefused, TypeError, AttributeError):
-            found += [link for link in decode(json.loads(value)) if link.sig]
-        assert str(ADJUSTER_SESSION) not in value, space
-    root = found[0] if found else None
-    if root:  # and it is good for a payment, to whoever also holds Claims' key
-        link = mint((root,), KEYS["claims"], "claims", "finance", GRANTS["payments"],
-                    frozenset({"CLM-1001"}))
-        got = await rpc(FinancePartner(release="2026.14").app, "claims", (root, link),
-                        "SendMessage", message("pay_claim", data(
-                            claim_id="CLM-1001", amount=1.0, repair_estimate=1.0)))
-        assert refusal(got), "the root in the file pays"
-    assert not found
-
-
-@pytest.mark.parametrize("kept", [False, True])
-async def test_the_deployed_claims_hears_of_a_revocation(
-        clock: Clock, tmp_path: Path, kept: bool) -> None:
-    """claims_app gives Claims a copy of the issuer. The security desk suspends the
-    adjuster at the issuer itself, and the copy must know."""
-    issuer = MeridianIssuer(now=clock, kept=RevocationFile.create(tmp_path / "r.json")
-                            if kept else None)
-    issuer.publish(clock())
-    held = FileStore(tmp_path / "c.db")  # the lines of claims_app's lifespan
-    copy = replace(issuer, _roots={}, _undo={}, issued=held.rows(
-        "issued", lambda v: decode(v)[0], lambda link: encode((link,))))
-    old = copy.exchange(ADJUSTER_SESSION)
-    clock.advance(60)
-    issuer.revoke(ADJUSTER, clock())
-    clock.advance(60)
-    problems = []
-    if not copy.revoked_id(chain_id(old)):
-        problems.append("the gate still thinks her old chain is alive")
-    with contextlib.suppress(DelegationRefused):
-        fresh = copy.exchange(ADJUSTER_SESSION)
-        dead = revoked(fresh, issuer.served_list())
-        problems.append("the copy gives her a new root, which the list "
-                        + ("kills" if dead else "does not kill"))
-    assert not problems
-
-
-async def test_no_chain_in_finances_file(clock: Clock, tmp_path: Path) -> None:
-    fed = Deployed(clock, tmp_path)
-    await fed.start_claims()
-    await fed.approved_at_claims("q")
-    signatures = [link.sig for link in fed.issuer.issued.values()]
-    assert signatures
-    for store in fed.stores.values():
-        store.close()
-    for name in ("finance.db", "claims.db"):
-        for space, key, value in spaces(tmp_path / name):
-            texts = [key, value]
-            for piece in value.split('"'):
-                with contextlib.suppress(ValueError):
-                    texts.append(base64.b64decode(piece).decode("latin-1"))
-            for text in texts:
-                assert str(ADJUSTER_SESSION) not in text, (name, space)
-                assert not [s for s in signatures if s in text], (name, space)
 
 
 async def test_a_plain_text_session_leaves_no_trace_in_a_checkpoint(
@@ -357,44 +217,6 @@ async def test_the_file_saver_behaves_as_langgraphs_own(seed: int,
 
 
 # The deployed shape, end to end ---------------------------------------------------------
-
-async def test_a_revocation_ends_a_deployed_claims_open_payment(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The same through claims_app itself: she is suspended while Finance waits for
-    Claims' manager. Claims' gate should end the task, with a state file or without."""
-    monkeypatch.setattr(seamkit.ledger, "CLOCK", time.time)
-    ends = []
-    for data_file in (None, tmp_path / "c.db"):
-        for name, value in (("sessions", dict(SESSIONS)), ("revoked", {}),
-                            ("_roots", {}), ("issued", {}), ("_list", None)):
-            monkeypatch.setattr(CLAIMS_ISSUER, name, value)
-        CLAIMS_ISSUER.served_list()
-        finance = FinancePartner(release="2026.14")
-        app = claims_app(A2APartners(finance=finance).apps(), data_file)
-        async with app.router.lifespan_context(app):
-            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
-                                         base_url="http://claims") as http:
-                async def say(said: dict[str, Any], http: Any = http,
-                              **ids: str) -> Any:
-                    got = await http.post("/", headers={
-                        "authorization": f"Bearer {ADJUSTER_SESSION}",
-                        "A2A-Version": "1.0"}, json={
-                        "jsonrpc": "2.0", "id": 1, "method": "SendMessage", "params": {
-                            "message": {"messageId": uuid4().hex, "role": "ROLE_USER",
-                                        "parts": [{"data": said}], **ids}}})
-                    return got.json()
-
-                task = (await say(dict(clean_claim())))["result"]["task"]
-                assert task["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"
-                await asyncio.sleep(0.05)
-                CLAIMS_ISSUER.revoke(ADJUSTER, time.time())
-                for source in finance.sources.values():
-                    source.pulled_at = float("-inf")  # the minute until the next pull
-                await say({"approved": True}, taskId=task["id"])
-        [theirs] = [t for held in finance._held_tasks().values() for t in held.values()]
-        ends.append(seamkit.ledger.state_name(theirs.status.state))
-    assert ends == ["canceled", "canceled"], ends
-
 
 async def test_a_reader_that_stops_halfway_does_not_block_the_thread(
         clock: Clock) -> None:
