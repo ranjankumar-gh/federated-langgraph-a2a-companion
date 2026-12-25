@@ -32,6 +32,7 @@ Kind = Literal["value", "text"]
 
 DEFAULT_MAX_CHARS = 2_000  # a text field the expectations do not cap
 QUESTION_MAX_CHARS = 500  # a partner's input-required question, before a person sees it
+QUESTION_MAX_TOTAL = 4_000  # and all its fields together, their names included
 DETAIL_MAX_CHARS = 200  # a refusal reason, before it reaches a log or a model
 CLOSED_TYPES = frozenset({"number", "integer", "boolean"})
 
@@ -165,7 +166,8 @@ def closed_value(rule: IngressRule, value: Any, seam: str, task_id: str,
             raise MalformedAnswer(seam, f"{rule.field} is not a list of rows", task_id)
         extra = sorted({k for row in value for k in row} - set(rule.items))
         if extra:
-            findings.append(f"{rule.field}: dropped {', '.join(extra)} from its rows")
+            names = quote(", ".join(extra), DETAIL_MAX_CHARS)  # the partner's own words
+            findings.append(f"{rule.field}: dropped {names} from its rows")
         return [{k: closed_value(r, row[k], seam, task_id, findings)
                  for k, r in rule.items.items() if k in row} for row in value]
     if isinstance(value, str):
@@ -209,10 +211,26 @@ def quote(value: Any, limit: int) -> Any:
     if isinstance(text, str):
         return text if len(text) <= limit else text[:limit] + " [cut]"
     if isinstance(text, dict):
-        return {k: quote(v, limit) for k, v in text.items()}
+        return {quote(k, limit): quote(v, limit) for k, v in text.items()}
     if isinstance(text, list):
         return [quote(v, limit) for v in text]
     return text
+
+
+def quote_question(question: Mapping[str, Any]) -> dict[str, Any]:
+    """A partner's question for a person: each name and value quoted, up to a total. If
+    some of it is left out, `cut` says how many fields (v1.1)."""
+    shown: dict[str, Any] = {}
+    room = QUESTION_MAX_TOTAL
+    for name, value in question.items():
+        name, value = quote(name, QUESTION_MAX_CHARS), quote(value, QUESTION_MAX_CHARS)
+        room -= chars(name) + chars(value)
+        if room < 0:
+            break
+        shown.setdefault(name, value)
+    if left := len(question) - len(shown):
+        shown["cut"] = left
+    return shown
 
 
 # The alarm, never the gate ---------------------------------------------------------------
@@ -335,5 +353,5 @@ def _shape(spec: Mapping[str, Any]) -> "Field":
 
 __all__ = ["Admitted", "IngressRule", "Kind", "Provenance", "UntrustedEgress", "admit",
            "clean", "derive", "egress", "log_findings", "merge_provenance",
-           "only_too_long", "own", "quote", "replies_of", "rule_for", "rules_of",
-           "signals", "tag", "unfit_reply", "withhold"]
+           "only_too_long", "own", "quote", "quote_question", "replies_of", "rule_for",
+           "rules_of", "signals", "tag", "unfit_reply", "withhold"]

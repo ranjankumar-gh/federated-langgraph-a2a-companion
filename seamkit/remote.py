@@ -92,7 +92,6 @@ from seamkit.errors import (
 )
 from seamkit.ingress import (
     DETAIL_MAX_CHARS,
-    QUESTION_MAX_CHARS,
     IngressRule,
     Provenance,
     admit,
@@ -100,6 +99,7 @@ from seamkit.ingress import (
     log_findings,
     only_too_long,
     quote,
+    quote_question,
     tag,
     unfit_reply,
     withhold,
@@ -421,7 +421,8 @@ def question_of(task: Task) -> dict[str, Any]:
     capped, and marked as partner text: whoever shows it quotes it and follows no link.
     """
     parts = get_data_parts(task.status.message.parts)
-    asked = quote(parts[0], QUESTION_MAX_CHARS) if parts else {}
+    asked = quote_question(parts[0]) if parts else {}
+    asked.pop("task_id", None)  # the task is the one that asks, whatever it says (v1.1)
     # Chapter 10: the digest an approval of this question is bound to.
     digest = question_digest(parts[0]) if parts else ""
     return {"task_id": task.id, **asked, "partner_text": sorted(asked),
