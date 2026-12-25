@@ -990,9 +990,9 @@ class FilteredNode(RemoteAgentNode):
     """The node with the two halves of the ingress filter that need the run's state.
 
     Before a send: egress, against the provenance of every field the seam sends, and
-    against the seam's own rules for what a person replies. After
-    a completed answer: the provenance tag of every field the answer wrote, under
-    `provenance`, beside the update. RemoteAgentNode.__call__ is unchanged.
+    against the seam's own rules for what a person replies. After a completed answer:
+    the provenance tag of every field the answer wrote, under `provenance`, beside the
+    update. RemoteAgentNode.__call__ is unchanged.
     """
 
     policy: CrossingPolicy = NO_CROSSING  # whose classes may cross to which owner
