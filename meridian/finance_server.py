@@ -33,9 +33,11 @@ behind it, so the executor answers it directly.
 import copy
 import logging
 import time
+import uuid
 from collections.abc import Callable, Collection, Mapping
-from dataclasses import dataclass, field, replace
-from datetime import date
+from dataclasses import asdict, dataclass, field, replace
+from datetime import UTC, date, datetime
+from pathlib import Path
 from typing import Any, TypedDict, cast
 
 import httpx
@@ -44,7 +46,14 @@ from a2a.helpers import get_data_parts, new_data_part, new_task_from_user_messag
 from a2a.server.agent_execution import RequestContext
 from a2a.server.events import EventQueue
 from a2a.server.tasks import InMemoryTaskStore, TaskUpdater
-from a2a.types import AgentCard
+from a2a.types import (
+    AgentCard,
+    Artifact,
+    Message,
+    Role,
+    TaskState,
+    TaskStatus,
+)
 from langgraph.checkpoint.memory import InMemorySaver
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
@@ -65,11 +74,13 @@ from seamkit.cards import card_digest
 from seamkit.contract import Field, SeamTerms, SkillTerms, publish
 from seamkit.delegation import Guard, Verified, chain_id
 from seamkit.errors import DelegationRefused, QuestionClosed, SeamError
-from seamkit.ledger import question_digest
+from seamkit.ledger import TERMINAL, question_digest, state_name
 from seamkit.revocation import RevocationSource, checker, still_holds
+from seamkit.store import FileSaver, FileStore, FileTaskStore
 from seamkit.server import (
     Countersigner,
     GraphExecutor,
+    Kept,
     Keys,
     Waiting,
     a2a_app,
@@ -227,6 +238,15 @@ def finance_card(release: str) -> AgentCard:
 PUBLISHED_DIGESTS = frozenset(card_digest(finance_card(r)) for r in TERMS)
 
 
+def _waiting_row(waiting: Waiting) -> dict[str, Any]:
+    """A waiting task without its chain: a chain is a credential, and this is a file."""
+    config = {k: v for k, v in waiting.config["configurable"].items()
+              if k != "delegation"}
+    return {**asdict(replace(waiting, config={})), "config": {
+        "configurable": {**config, "chain_lost": True},
+        "metadata": waiting.config.get("metadata", {})}}
+
+
 @dataclass
 class FinancePartner:
     release: str = "2026.11"
@@ -242,8 +262,13 @@ class FinancePartner:
     countersigns: bool = False
     # Who Finance says may approve a payment, and in which role
     approvers: dict[str, str] = field(default_factory=lambda: dict(FINANCE_APPROVERS))
+    # The file Finance keeps its state in. None keeps it in memory, which is for tests:
+    # a Finance that forgets its keys at a restart pays a repeat again
+    store: FileStore | None = None
 
     def __post_init__(self) -> None:
+        if self.store:
+            self.checkpointer = FileSaver(self.store)
         sources = (revocation_sources() if self.revocations is None
                    else self.revocations)
         self.sources = sources
@@ -266,11 +291,13 @@ class FinancePartner:
         graph.add_edge("make_payment", END)
         self.graph = graph.compile(checkpointer=self.checkpointer)
         self.memos: dict[str, str] = {}  # claim -> the memo printed on its payment
-        self.paid: list[dict[str, Any]] = []  # every payment, with who approved it
+        self.payments = self._rows("payments")  # number -> payment
+        self.paid = list(self.payments.values())  # each one, with who approved it
         self.executor = PaymentsExecutor(
             self.graph, "payments",
             to_input=self._received,
             to_artifact=self._paid,
+            store=FileTaskStore(self.store) if self.store else None,
             own="finance" if self.addressed else "", now=self.now, voids=self._void,
             made=self._made)
         # One push config store across releases, like the task store; the inbox rings
@@ -278,10 +305,52 @@ class FinancePartner:
         self.pushing = push_sender(self.push) if self.push else None
         self.executor.push = self.pushing[1] if self.pushing else None
         # The guard's task bindings outlive any one release's app.
-        self.bound: dict[str, tuple[str, str]] = {}
-        self.holders: dict[str, str] = {}
-        self.keys: Keys = {}  # Chapter 12: the key index, kept like the task store
+        self.bound: dict[str, tuple[str, str]] = self._rows("bound")
+        self.holders: dict[str, str] = self._rows("holders")
+        # Chapter 12: the key index, kept like the task store
+        self.keys: Keys = self._rows("keys", lambda v: Kept(**v), asdict)
+        if self.store:
+            self.executor.waiting = self._rows(
+                "waiting", lambda v: Waiting(**v), _waiting_row)
+            self.executor.held = self._rows("held")
+            self._after_restart()
         self.ship(self.release)
+
+    def _rows(self, space: str, load: Callable[[Any], Any] = lambda v: v,
+              plain: Callable[[Any], Any] = lambda v: v) -> dict[Any, Any]:
+        return self.store.rows(space, load, plain) if self.store else {}
+
+    def _after_restart(self) -> None:
+        """Settle the tasks a run was working on when the process ended.
+
+        No run is left to finish them. The payments log says which were paid; the rest
+        paid nothing, and say so. A task that waits on a person or on its caller is
+        left as it is, because its question and its checkpoint were both kept.
+        """
+        tasks = cast(FileTaskStore, self.executor.store)
+        for owner, held in tasks.owners().items():
+            for task_id, task in held.items():
+                state = state_name(task.status.state)
+                made = self._made(task_id)
+                if state in TERMINAL or not made and (
+                        task_id in self.executor.waiting
+                        or state in ("input-required", "auth-required")):
+                    continue
+                status = TaskStatus(state=TaskState.TASK_STATE_COMPLETED)
+                if made:
+                    task.artifacts.append(Artifact(artifact_id=str(uuid.uuid4()),
+                                                   name="payments",
+                                                   parts=[new_data_part(made)]))
+                else:
+                    status = TaskStatus(state=TaskState.TASK_STATE_FAILED, message=Message(
+                        message_id=str(uuid.uuid4()), role=Role.ROLE_AGENT,
+                        task_id=task_id, context_id=task.context_id,
+                        parts=[new_data_part({"error": "Interrupted", "detail":
+                                              "Finance restarted before the payment"})]))
+                status.timestamp.FromDatetime(datetime.fromtimestamp(self.now(), UTC))
+                task.status.CopyFrom(status)
+                tasks.keep(owner, task_id)
+                self.executor.close(task_id)
 
     def ship(self, release: str) -> None:
         """Deploy a release's card. Open tasks keep running on the same graph and store,
@@ -314,7 +383,11 @@ class FinancePartner:
         for live, kept in zip(stores, copy.deepcopy(backup.checkpoints), strict=True):
             live.clear()
             live.update(kept)
-        self.executor.waiting = dict(backup.waiting)
+        self.executor.waiting.clear()
+        self.executor.waiting.update(backup.waiting)
+        for kept_in_file in (saver, self.executor.store):
+            if isinstance(kept_in_file, FileSaver | FileTaskStore):
+                kept_in_file.rewrite()
 
     def _held_tasks(self) -> dict[str, Any]:
         """The in-memory store's own dict: what a database restore would put back."""
@@ -336,6 +409,7 @@ class FinancePartner:
                           # Chapter 13: which task paid it, when, and where it is now
                           "task_id": out.get("task_id", ""), "at": self.now(),
                           "sent": False, "voided": False})
+        self._write(self.paid[-1])
         return {"payment_ref": out["payment_ref"]}
 
     def _void(self, request: Mapping[str, Any]) -> dict[str, Any] | str:
@@ -349,6 +423,7 @@ class FinancePartner:
         if payment["sent"]:  # the money has left: a recovery is for people
             return f"{payment['payment_ref']} left in the payment run"
         payment["voided"] = True
+        self._write(payment)
         return {"outcome": "voided", "owed": 0.0, "residue": ""}
 
     def payment_run(self) -> list[str]:
@@ -358,7 +433,13 @@ class FinancePartner:
                and self.now() - p["at"] >= held]
         for payment in due:
             payment["sent"] = True
+            self._write(payment)
         return [p["payment_ref"] for p in due]
+
+    def _write(self, payment: dict[str, Any]) -> None:
+        """The payments log's own copy, in the file if there is one."""
+        at = next(n for n, p in enumerate(self.paid) if p is payment)
+        self.payments[at] = payment
 
     def _question(self, state: PaymentState, stage: str) -> dict[str, Any]:
         claim = state["claim"]
@@ -473,6 +554,8 @@ class FinancePartner:
 
     def _holds(self, config: RunnableConfig) -> str:
         """The commit act point: does the chain the task last held still hold?"""
+        if config["configurable"].get("chain_lost"):  # no file holds a chain
+            return "lost in a restart"
         chain = config["configurable"].get("delegation")
         if not chain:
             return "ok"
@@ -485,3 +568,9 @@ class FinancePartner:
         # A new order in a context starts clean: no approval of an earlier one is left
         return {"claim": claim, "approvers": [], "approval": "", "refused": "",
                 "again": 0}
+
+
+def finance_app(data: Path, release: str = "2026.15",
+                push: httpx.AsyncClient | None = None) -> ASGIApp:
+    """The deployable shape: one Finance process, with its state in the file `data`."""
+    return FinancePartner(release=release, push=push, store=FileStore(data)).app

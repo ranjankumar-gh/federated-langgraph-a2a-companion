@@ -802,9 +802,11 @@ class RemoteAgentNode:
             dict(data), role=Role.ROLE_USER,
             context_id=(link or {}).get("context_id") or None,
             task_id=(link or {}).get("task_id") or None)
+        first = False
         if key:  # the sender chooses a message's id; ours is the ledger's key
             message.message_id = key
             if self.seam.commits:  # in the book before it is on the wire
+                first = key not in self.orders.orders
                 self.orders.leaves(key, seamkit.ledger.CLOCK())
         # A2A messages carry no skill field; the skill id travels in metadata.
         message.metadata.update({"skill": self.seam.skill})
@@ -818,7 +820,12 @@ class RemoteAgentNode:
             inject(message.metadata)  # the trace context crosses in the message
             if key and (parent := traceparent(span)):
                 self.traces[key] = parent  # the ledger entry keeps it
-            return await self._exchange(message, data, key)
+            try:
+                return await self._exchange(message, data, key)
+            except DelegationRefused:  # here or at the partner's door: no task was opened
+                if first and key:
+                    self.orders.never_left(key)
+                raise
 
     async def _exchange(self, message: Message, data: Mapping[str, Any],
                         key: str | None) -> Task:

@@ -42,6 +42,7 @@ from northgate.server import NORTHGATE_URL, NorthgatePartner
 from seamkit.contract import Expectations, load_expectations, seam_spec
 from seamkit.delegation import DelegationAuth, Grant, as_peer, chain_id
 from seamkit.inventory import SeamInventory
+from seamkit.jobs import OrderBook
 from seamkit.push import PushTo
 from seamkit.trust import PartnerTrust
 from seamkit.remote import (
@@ -201,19 +202,22 @@ def a2a_workers(connections: Mapping[str, PartnerConnection],
                 issuer: MeridianIssuer = CLAIMS_ISSUER,
                 gates: bool = True,
                 bells: Mapping[str, PushTo] | None = None,
+                orders: OrderBook | None = None,
                 ) -> dict[str, RemoteAgentNode]:
     """One node per seam. Since Chapter 7 each has the resume gate in front of it;
     `gates=False` builds Chapter 6's nodes, which never re-check a recorded task.
-    `bells` gives a seam the push config its new tasks are sent with (Chapter 11)."""
+    `bells` gives a seam the push config its new tasks are sent with (Chapter 11).
+    `orders` is the process's one book of what it has ordered; a server keeps it in a
+    file (seamkit.store), and without one it lasts as long as these nodes do."""
     authority = partial(run_chain_id, issuer)
-    rung = bells or {}
+    rung, book = bells or {}, orders or OrderBook()
     if not gates:
         return {name: RemoteAgentNode(spec, connections[name], log, authority,
-                                      rung.get(name, no_push))
+                                      rung.get(name, no_push), orders=book)
                 for name, spec in seams.items()}
     return {name: ResumeGate(spec, connections[name], log, authority,
                              rung.get(name, no_push), policy=MERIDIAN_POLICY,
-                             issuer=issuer)
+                             issuer=issuer, orders=book)
             for name, spec in seams.items()}
 
 
@@ -246,9 +250,10 @@ def build_a2a_graph(connections: Mapping[str, PartnerConnection],
                     review: Node | None = None,
                     reader: Reader = keyword_reader,
                     bells: Mapping[str, PushTo] | None = None,
+                    orders: OrderBook | None = None,
                     ) -> ClaimGraph:
     """`review` replaces the review node (the incident's); `reader` is its model."""
-    nodes = a2a_workers(connections, log, seams, issuer, gates, bells)
+    nodes = a2a_workers(connections, log, seams, issuer, gates, bells, orders)
     return build_graph(with_review(nodes, review or reviewer(reader)), checkpointer)
 
 

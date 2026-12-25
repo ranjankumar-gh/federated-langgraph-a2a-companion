@@ -51,6 +51,11 @@ class OrderBook:
         self.fresh.discard(key)
         self.orders.setdefault(key, now)
 
+    def never_left(self, key: str) -> None:
+        """The first send of this key was refused before anything was done with it."""
+        self.orders.pop(key, None)
+        self.fresh.add(key)
+
     def may_have_left(self, key: str) -> bool:
         return key in self.orders or key not in self.fresh
 
