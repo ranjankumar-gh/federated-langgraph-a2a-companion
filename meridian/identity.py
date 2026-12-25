@@ -155,7 +155,8 @@ class MeridianIssuer:
         subject, _ = self.sessions[session]
         return sign_approval(Approval(ISSUER, subject, ROLES.get(subject, ""), task_id,
                                       claim, amount, asked,
-                                      decision="yes" if approved else "no"), self.key)
+                                      decision="yes" if approved else "no",
+                                      at=self.now()), self.key)
 
     def revoke(self, subject: str, at: float) -> RevocationList:
         """Suspend a person: end her sessions, drop her cached roots, sign a list."""

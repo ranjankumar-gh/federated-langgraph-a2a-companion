@@ -13,7 +13,9 @@ with two bare interrupt() calls behind Chapter 3's executor: the opening inciden
 Each owner vouches for its own person. Meridian's signature names the approver at Claims;
 Finance looks its own approver up in its own list (`FINANCE_APPROVERS`). An answer that
 proves nothing is refused, and the question stays open for the right person. A no is an
-answer: it closes the question, and nothing is paid.
+answer: it closes the question, and nothing is paid. An approval is dated, and Finance
+looks at Meridian's list again when it uses one: a manager suspended while Finance's own
+approver was being asked no longer speaks for Claims, so whoever took over is asked.
 
 Release 2026.14 (Chapter 12) states a key window on pay_claim: for 24 hours, a send that
 repeats a key gets the task the first send opened. The key index is kept across releases
@@ -55,13 +57,14 @@ from meridian.identity import (
     KEYS,
     MERIDIAN,
     MERIDIAN_TRUSTS,
+    ROOT_LIFETIME,
     revocation_sources,
 )
-from seamkit.approval import SAID_NO, decode_approval, refuse_approval
+from seamkit.approval import SAID_NO, Approval, decode_approval, refuse_approval
 from seamkit.cards import card_digest
 from seamkit.contract import Field, SeamTerms, SkillTerms, publish
 from seamkit.delegation import Guard, Verified, chain_id
-from seamkit.errors import QuestionClosed, SeamError
+from seamkit.errors import DelegationRefused, QuestionClosed, SeamError
 from seamkit.ledger import question_digest
 from seamkit.revocation import RevocationSource, checker, still_holds
 from seamkit.server import (
@@ -153,6 +156,7 @@ class PaymentState(TypedDict, total=False):
     payment_ref: str
     approvers: list[str]  # Chapter 10: who approved, as each owner's identity says
     task_id: str  # Chapter 13: the task that made the payment, which a void names
+    approval: str  # the Claims approval as it arrived: checked again when it is used
     refused: str  # why the last answer was refused; "" once one was accepted
     again: int  # how often a question on this task was asked again
 
@@ -234,8 +238,8 @@ class FinancePartner:
                 "claims_approval", lambda s: "again" if s.get("refused") else "next",
                 {"again": "claims_approval", "next": "finance_approval"})
             graph.add_conditional_edges(
-                "finance_approval", lambda s: "again" if s.get("refused") else "next",
-                {"again": "finance_approval", "next": "make_payment"})
+                "finance_approval", self._after_finance,
+                ["claims_approval", "finance_approval", "make_payment"])
         else:
             graph.add_edge(START, "make_payment")
         graph.add_edge("make_payment", END)
@@ -358,9 +362,36 @@ class FinancePartner:
                                   {**question, "to": "claims/claims_manager"}))
         if why:  # the answer's body never says who answered; the signature does
             return self._refuse(state, why, task)
-        approval = decode_approval(str(cast(dict[str, Any], answer)["approval"]))
+        carried = str(cast(dict[str, Any], answer)["approval"])
+        approval = decode_approval(carried)
         assert approval is not None  # refuse_approval decoded it already
-        return {"approvers": [approval.approver], "refused": ""}
+        if why := self.withdrawn(approval):
+            return self._refuse(state, why, task)
+        return {"approvers": [approval.approver], "approval": carried, "refused": ""}
+
+    def withdrawn(self, approval: Approval) -> str:
+        """May this person still say it? Why not, by the issuer's list now, or ""."""
+        source = self.sources.get(approval.issuer)
+        if source is None:
+            return f"no revocation list from {approval.issuer} to check it against"
+        if not approval.at:
+            return "the approval has no date"
+        source.ring(self.now())  # money rests on it: a fresh list, not the minute's copy
+        try:
+            cut = source.current(self.now()).subjects.get(approval.approver)
+        except DelegationRefused as exc:
+            return exc.detail
+        # The list cuts by the expiry of a root, so the date is put in the same terms
+        if cut is not None and approval.at + ROOT_LIFETIME <= cut:
+            return f"{approval.approver} may no longer approve"
+        return ""
+
+    @staticmethod
+    def _after_finance(state: PaymentState) -> str:
+        """Pay, ask again here, or ask Claims again: its approval no longer stands."""
+        if not state.get("refused"):
+            return "make_payment"
+        return "finance_approval" if state["approvers"] else "claims_approval"
 
     def _finance_approval(self, state: PaymentState,
                           config: RunnableConfig) -> PaymentState:
@@ -376,6 +407,9 @@ class FinancePartner:
             return self._refuse(state, why, "")
         if answer.get("approved") is not True:
             return self._refuse(state, SAID_NO, str(config["configurable"]["task_id"]))
+        first = decode_approval(state.get("approval", ""))
+        if why := self.withdrawn(first) if first else "no Claims approval is on record":
+            return {**self._refuse(state, why, ""), "approvers": []}
         return {"approvers": [*approvers, approver], "refused": ""}
 
     def _not_ours(self, approver: str, approvers: Collection[str]) -> str:
@@ -398,11 +432,15 @@ class FinancePartner:
         if why := self._not_ours(approver, state.get("approvers", [])):
             raise ApprovalRefused("payments", why, task_id)
         try:
-            return await self.executor.answer(
+            said = await self.executor.answer(
                 task_id, {"approver": approver, "approved": approved},
                 holds=self._holds)
         except QuestionClosed as exc:  # called off, or answered, while this one came
             raise ApprovalRefused("payments", exc.detail, task_id) from exc
+        state = (await self.graph.aget_state(waiting.config)).values
+        if said == "ok" and (why := state.get("refused", "")):  # asked again: not used
+            raise ApprovalRefused("payments", why, task_id)
+        return said
 
     def _holds(self, config: RunnableConfig) -> str:
         """The commit act point: does the chain the task last held still hold?"""
@@ -416,4 +454,5 @@ class FinancePartner:
         if "payment_memo" in claim:
             self.memos[str(claim["claim_id"])] = str(claim["payment_memo"])
         # A new order in a context starts clean: no approval of an earlier one is left
-        return {"claim": claim, "approvers": [], "refused": "", "again": 0}
+        return {"claim": claim, "approvers": [], "approval": "", "refused": "",
+                "again": 0}

@@ -43,6 +43,9 @@ class Approval:
     # What she said, under the signature. A credential signed before this field existed
     # does not verify with it, so the default can never turn silence into a yes.
     decision: str = "yes"
+    # When she said it, on the issuer's clock. She may lose the right to say it later, so
+    # whoever relies on it checks the date against the issuer's list when it is used.
+    at: float = 0.0
 
 
 # Why a verified answer is still no approval: the one refusal that closes the question.

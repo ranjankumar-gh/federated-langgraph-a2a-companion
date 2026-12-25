@@ -23,6 +23,7 @@ from meridian.identity import (
     MANAGER,
     MANAGER_SESSION,
     MERIDIAN,
+    ROLES,
 )
 from meridian.inprocess import ClaimGraph
 from meridian.samples import clean_claim
@@ -306,3 +307,63 @@ async def test_a_new_order_in_the_same_context_is_not_an_answer(clock: Clock) ->
     [question] = get_data_parts(back.status.message.parts)
     assert "refused" not in question  # asked for the first time, not asked again
     assert meridian.finance.paid == []
+
+
+# B4: a manager who is suspended has not approved --------------------------------------
+
+@pytest.fixture
+def next_manager(monkeypatch: pytest.MonkeyPatch) -> tuple[str, str]:
+    """Whoever takes over from the manager: her session, and her name."""
+    monkeypatch.setitem(ROLES, "manager:mgr-205", "claims/claims_manager")
+    return "session-mgr-205", "manager:mgr-205"
+
+
+@pytest.mark.parametrize("wait", [6.0, 120.0])  # the list is pulled anew after 5 s
+async def test_a_yes_from_a_manager_suspended_before_it_is_used(
+        clock: Clock, wait: float) -> None:
+    meridian = TwoParty(clock)
+    graph, asked = await asked_on(meridian, "gone")
+    answer = answered(meridian, asked, yes=True)  # signed on Monday
+    meridian.issuer.revoke(MANAGER, clock())  # suspended on Tuesday
+    clock.advance(wait)
+    out = await graph.ainvoke(Command(resume=answer), thread("gone"))
+    assert MANAGER in asked_of(out)["refused"]
+    assert meridian.finance.executor.waiting == {} and meridian.finance.paid == []
+
+
+async def test_a_manager_suspended_while_finance_waits_is_asked_for_again(
+        clock: Clock, next_manager: tuple[str, str]) -> None:
+    meridian = TwoParty(clock)
+    session, name = next_manager
+    meridian.issuer.sessions[session] = (name, frozenset())
+    graph, task_id = await at_finance(meridian, "mid")
+    clock.advance(60)
+    meridian.issuer.revoke(MANAGER, clock())
+    clock.advance(120)
+    with pytest.raises(ApprovalRefused, match=MANAGER):
+        await meridian.finance.approve(task_id, FA_12)
+    assert meridian.finance.paid == []
+    assert await wake(graph, thread("mid"), set()) == "asking"
+    head = await graph.aget_state(thread("mid"))
+    again = head.interrupts[0].value  # the question is back with Claims' managers
+    with pytest.raises(TaskUnfinished):
+        await graph.ainvoke(Command(resume=answered(meridian, again, yes=True,
+                                                    session=session)), thread("mid"))
+    assert meridian.finance.paid == []  # and Finance's own approver is asked again too
+    await meridian.finance.approve(task_id, FA_12)
+    assert [p["approvers"] for p in meridian.finance.paid] == [[name, FA_12]]
+
+
+async def test_an_approval_that_cannot_be_checked_is_not_used(clock: Clock) -> None:
+    """No list, a stale one, or no date on the approval: unclear, so refused."""
+    meridian = TwoParty(clock)
+    finance = meridian.finance
+    signed = meridian.issuer.approve(MANAGER_SESSION, "t", "CLM-1001", 3_000.0, "q")
+    assert signed.at == clock()
+    assert finance.withdrawn(signed) == ""
+    assert "no date" in finance.withdrawn(replace(signed, at=0.0))
+    meridian.issuer.serving = False
+    clock.advance(DAY)
+    assert "stale" in finance.withdrawn(signed)
+    finance.sources = {}
+    assert "no revocation list" in finance.withdrawn(signed)
