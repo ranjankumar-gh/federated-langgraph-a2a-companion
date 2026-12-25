@@ -4,6 +4,7 @@ tokens."""
 
 import asyncio
 import json
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, cast
@@ -180,6 +181,9 @@ async def test_a_higher_ceiling_buys_the_self_check() -> None:
 
 async def test_a_usage_report_is_signed_with_the_partners_key() -> None:
     screening = Screening(release("2027.04"), priced=True)
+    assert screening.risk.meter
+    at = time.time()  # a report is signed, and dated, each time the task leaves
+    screening.risk.meter.now = lambda: at
     await screening.screen(claims()[1:])
     entry = screening.ledger.entries([SCREENING])[0]
     with seamkit_run():

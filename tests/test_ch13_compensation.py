@@ -208,6 +208,13 @@ async def test_a_refused_approval_after_the_booking_undoes_the_booking(
     asked = await saga.booked_and_waiting(graph, "r13")
     wrong = saga.approval(asked, LEAD_SESSION)  # signed, but by the team lead
     out = await graph.ainvoke(Command(resume=wrong), thread("r13"))
+    asked = out["__interrupt__"][0].value  # refused: still open for the manager
+    assert asked["refused"] and saga.booking().cancelled is None
+    no = saga.issuer.approve(MANAGER_SESSION, str(asked["task_id"]),
+                             str(asked["claim_id"]), float(asked["amount"]),
+                             str(asked["asked"]), approved=False)
+    out = await graph.ainvoke(Command(resume={
+        "approved": False, "approval": encode_approval(no)}), thread("r13"))
     assert out["aborted"].startswith("payments: PartnerFailed")
     assert out["undone"]["payments"] == "not committed"
     assert out["undone"]["repair_booking"] == "compensated"

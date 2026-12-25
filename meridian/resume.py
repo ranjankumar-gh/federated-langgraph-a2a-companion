@@ -42,6 +42,7 @@ from seamkit.errors import (
     DelegationRefused,
     DelegationRevoked,
     PartnerNeedsAuth,
+    SeamError,
     WaitExpired,
 )
 from seamkit.ledger import TERMINAL, LedgerEntry, observe, state_name
@@ -71,10 +72,12 @@ class ResumeGate(FilteredNode):
             if step == "hold":
                 raise ContractBreach(name, "the card changed under a waiting task",
                                      task.id)
-            if step == "expire":
-                await self._withdraw(task.id)
+            if step == "expire" and (
+                    ended := await self._withdraw(task.id)) != "completed":
                 raise WaitExpired(name, f"waited on {entry.get('waiting_on')} past "
-                                  f"{self.seam.wait_seconds:g} s", task.id)
+                                  f"{self.seam.wait_seconds:g} s"
+                                  + ("" if ended in TERMINAL else
+                                     "; its cancel is not confirmed"), task.id)
             if step in ("cancel", "renew"):  # Chapter 7's act point, unchanged
                 await self.recheck(task.id, entry["authority"],
                                    state_name(task.status.state),
@@ -88,8 +91,12 @@ class ResumeGate(FilteredNode):
                     self.issuer.revoked_id(entry["authority"]), self.seam.roles,
                     self.seam.asks_caller, self.seam.wait_seconds)
 
-    async def _withdraw(self, task_id: str) -> None:
-        """Cancel a task Claims stopped waiting for, under the run's own chain."""
+    async def _withdraw(self, task_id: str) -> str:
+        """Cancel a task Claims stopped waiting for, under the run's own chain.
+
+        Returns the state the partner's task has now, or "unknown". A task can finish
+        while Claims gives up on it, and then there is an answer to take after all.
+        """
         try:
             await self.partner.client.cancel_task(
                 CancelTaskRequest(id=task_id),
@@ -98,6 +105,14 @@ class ResumeGate(FilteredNode):
         except (A2AClientError, A2AError) as exc:
             outcome = type(exc).__name__
         self.log(self._record("cancel", ())(task_id=task_id, state=outcome))
+        try:
+            ended = state_name((await self.read(task_id)).status.state)
+        except SeamError:
+            ended = "unknown"
+        if ended not in TERMINAL:  # a person hears: the task may still be answered
+            logger.warning("cancel of %s on %s not confirmed: %s, and it reads %s",
+                           task_id, self.seam.name, outcome, ended)
+        return ended
 
     async def recheck(self, task_id: str, chain: str, state: str, claim: str) -> None:
         """Before the node reads or resumes a task: does its authority still hold?"""

@@ -357,7 +357,11 @@ async def test_a_dropped_stream_leaves_the_task_running() -> None:
     assert isinstance(await anext(again), Task)  # a subscribe starts with the task
     await again.aclose()
     await risk.finish_lookups()
-    task = await handler.on_get_task(GetTaskRequest(id=first.id), context)
+    for _ in range(500):  # the run has ended; its last event is still on its way
+        task = await handler.on_get_task(GetTaskRequest(id=first.id), context)
+        if task and task.status.state == TaskState.TASK_STATE_COMPLETED:
+            break
+        await asyncio.sleep(0.01)
     assert task is not None and task.status.state == TaskState.TASK_STATE_COMPLETED
     assert len(risk.executor.received) == 1  # read, never sent again
 

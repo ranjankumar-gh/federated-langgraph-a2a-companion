@@ -12,7 +12,9 @@ is a node in the claim's own thread. When the claim's decision is reversed it wa
 ledger newest first, one action per superstep, so every intent is checkpointed before
 the call it records:
 
-- a step whose task has not committed is cancelled, and read again;
+- a step whose task has not committed is cancelled, and read again. It is "cancelled"
+  only when the partner's task says so. With no such word it is "open": a person hears,
+  the other steps are undone, and then the run ends, so the next one asks again;
 - a step that committed, with a compensating skill, gets a compensation entry, and then
   the compensation is sent under a key derived from the forward key;
 - a step with nothing to undo is recorded as such, and nothing is sent.
@@ -31,7 +33,12 @@ from a2a.helpers import get_data_parts
 
 from seamkit.contract import Breach
 from seamkit.delegation import DelegationAuth, Grant, run_value, run_values
-from seamkit.errors import DelegationRefused, PartnerFailed, SeamError
+from seamkit.errors import (
+    DelegationRefused,
+    PartnerFailed,
+    PartnerUnavailable,
+    SeamError,
+)
 from seamkit.ingress import DETAIL_MAX_CHARS, quote
 from seamkit.ledger import TERMINAL, LedgerEntry, compensation, observe, state_name
 from seamkit.reconcile import Finding, log_finding, not_found
@@ -40,7 +47,7 @@ from seamkit.cards import card_digest
 
 HOUR = 3600
 OPEN = frozenset({"submitted", "working", "input-required", "auth-required"})
-FINDINGS = frozenset({"residue", "refused", "uncompensated", "lost"})
+FINDINGS = frozenset({"residue", "refused", "uncompensated", "lost", "open"})
 
 
 @dataclass(frozen=True)
@@ -138,14 +145,16 @@ class Compensator:
         """(ledger key, plan row) still to settle, newest first.
 
         A reversed claim undoes every step it took. An orphan adopted from the
-        reconciliation job is undone whatever the claim's decision is.
+        reconciliation job is undone whatever the claim's decision is. A step whose
+        cancel nobody confirmed is not settled: it comes after all the others.
         """
         ledger, undone = state.get("ledger", {}), state.get("undone", {})
         rows = [(s.seam, s) for s in reversed(self.plan.steps)
                 if s.seam in ledger and state.get("decision") == "refer"]
         rows += [(key, self.plan.step(seam))
                  for key, seam in state.get("orphans", {}).items()]
-        return [(key, step) for key, step in rows if key not in undone]
+        return ([(key, step) for key, step in rows if key not in undone]
+                + [(key, step) for key, step in rows if undone.get(key) == "open"])
 
     def pending(self, state: Mapping[str, Any]) -> bool:
         return bool(self.todo(state))
@@ -158,13 +167,16 @@ class Compensator:
                                    detail="no task id: the reconciliation job looks "
                                           "its key up")
             with run_values(compensating=state["claim_id"], undoes=forward["task_id"]):
-                return await self.undo_one(key, step, forward, state)
+                try:
+                    return await self.undo_one(key, step, forward, state)
+                except PartnerUnavailable as exc:  # its state now is anybody's guess
+                    return self.still_open(key, step, forward, state, exc.detail)
         return {}
 
     async def undo_one(self, key: str, step: SagaStep, forward: LedgerEntry,
                        state: Mapping[str, Any]) -> dict[str, Any]:
         if step.seam not in self.undo:  # nothing to undo: only an open task is ended
-            return await self.end_open(key, step, forward)
+            return await self.end_open(key, step, forward, state)
         node = self.node(key, step)
         undo = state["ledger"].get(node.seam.name)
         if undo is None:  # nothing sent yet: the forward task, read fresh, decides
@@ -181,7 +193,7 @@ class Compensator:
                 seen = {"ledger": {key: observe(forward, task, node.partner.release)}}
                 if state_name(task.status.state) == "completed":
                     return seen  # it committed meanwhile: the next pass compensates
-                return {**seen, **self.settle(step, key, "cancelled", forward)}
+                return {**seen, **self.called_off(key, step, seen["ledger"][key], state)}
             if now != "completed":  # failed, rejected, canceled: nothing committed
                 return self.settle(step, key, "not committed", forward)
             if not step.compensated_by:  # nothing to undo, or a cost accepted
@@ -222,20 +234,41 @@ class Compensator:
             return {**ledger, **self.settle(step, key, "uncompensated", forward, seen)}
         return ledger  # recorded unknown or working: the next pass reads it again
 
-    async def end_open(self, key: str, step: SagaStep,
-                       forward: LedgerEntry) -> dict[str, Any]:
+    def called_off(self, key: str, step: SagaStep, forward: LedgerEntry,
+                   state: Mapping[str, Any]) -> dict[str, Any]:
+        """What a cancel came to, in the partner's word: its task's state, read after."""
+        if forward["state"] == "canceled":
+            return self.settle(step, key, "cancelled", forward)
+        if forward["state"] in TERMINAL:  # failed or rejected: over, and not by us
+            return self.settle(step, key, "not committed", forward)
+        return self.still_open(key, step, forward, state,
+                               f"the task still reads {forward['state']} after a cancel")
+
+    def still_open(self, key: str, step: SagaStep, forward: LedgerEntry,
+                   state: Mapping[str, Any], why: str) -> dict[str, Any]:
+        """Nobody confirmed that this step is over. Say so once, to a person, and let
+        the other steps be undone; then end the run here, so the next one asks again."""
+        if state.get("undone", {}).get(key) == "open":
+            raise PartnerUnavailable(step.seam, f"still open: {why}", forward["task_id"])
+        return self.settle(step, key, "open", forward, detail=why)
+
+    async def end_open(self, key: str, step: SagaStep, forward: LedgerEntry,
+                       state: Mapping[str, Any]) -> dict[str, Any]:
         """A step the plan undoes with nothing: settled, or cancelled if still open."""
         if forward["state"] == "completed":
             return self.settle(step, key, step.settles, forward)
-        if forward["state"] in TERMINAL or step.seam not in self.forward:
+        if forward["state"] in TERMINAL:
             return self.settle(step, key, "not committed", forward)
+        if step.seam not in self.forward:
+            return self.settle(step, key, "uncompensated", forward,
+                               detail="the task is open, and no node here can cancel it")
         node = self.forward[step.seam]
         await node.cancel(forward["task_id"])
         task = await node.read(forward["task_id"])
         seen = {"ledger": {key: observe(forward, task, node.partner.release)}}
         if state_name(task.status.state) == "completed":
             return seen  # it committed meanwhile: the next pass settles it
-        return {**seen, **self.settle(step, key, "cancelled", forward)}
+        return {**seen, **self.called_off(key, step, seen["ledger"][key], state)}
 
     def node(self, key: str, step: SagaStep) -> RemoteAgentNode:
         """The undo node for this entry; an adopted orphan's undo has its own name."""

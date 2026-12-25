@@ -33,6 +33,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
@@ -94,6 +95,7 @@ from seamkit.ingress import (
     tag,
     withhold,
 )
+from seamkit.jobs import OrderBook, job_key
 from seamkit.ledger import (
     LedgerEntry,
     intended,
@@ -169,6 +171,7 @@ class SeamSpec:
     # its key up first (a partner that honours no key)
     retry: RetryPolicy = NO_RETRY
     lookup: bool = False
+    commits: bool = False  # a task changes something at the partner: once per job
 
 
 @dataclass(frozen=True)
@@ -439,6 +442,8 @@ class RemoteAgentNode:
     # key -> what the task is for, decided before the send
     costs: Costs | None = None
     purposes: dict[str, str] = field(default_factory=dict)
+    # What Claims has ordered on this seam, by job, and since when (seamkit.jobs)
+    orders: OrderBook = field(default_factory=OrderBook)
 
     async def __call__(self, state: Mapping[str, Any]) -> dict[str, Any]:
         name = self.seam.name
@@ -447,11 +452,13 @@ class RemoteAgentNode:
             if self.breaker and (why := self.breaker.refuses(seamkit.ledger.CLOCK())):
                 self.log(self._record("send", self.seam.sends)(error="BreakerOpen"))
                 raise BreakerOpen(name, why)  # nothing recorded, nothing sent
-            return {"ledger": {name: self.intend()}}
+            return {"ledger": {name: self.intend(state)}}
         sending = {k: state[k] for k in self.seam.sends}
         said: Mapping[str, Any] | None = sending  # what this entry sends, if anything
         if entry["state"] == "unknown":  # sent, answer lost: the same key, or a lookup
             task = await self.recover(sending, entry)
+        elif self.may_have_left(entry):  # "about to send", but not by this run
+            task = await self.pick_up(sending, entry)
         elif not entry["task_id"]:
             try:  # one superstep later: send under the key the checkpoint holds
                 looks = self.seam.lookup and not self.held_back()
@@ -560,11 +567,46 @@ class RemoteAgentNode:
                 sleep=self.sleep, held=self.breaker_holds)
         try:  # a key nobody honours, or a window spent: look, and never send again
             if task := await self.lookup(entry):
-                return task
+                return self.same_request(task, sending)
         except PartnerUnavailable:
             pass
         raise PartnerUnavailable(self.seam.name, f"sent, outcome unknown: {why}",
                                  entry["task_id"])
+
+    def may_have_left(self, entry: LedgerEntry) -> bool:
+        """An order for this entry's job may be at the partner, though the entry says
+        "intended": an earlier process wrote it, or another run got there first."""
+        return (self.seam.commits and entry["state"] == "intended"
+                and not entry["task_id"]
+                and self.orders.may_have_left(entry["idempotency_key"]))
+
+    async def pick_up(self, sending: Mapping[str, Any], entry: LedgerEntry) -> Task:
+        """An order that may have been made: ask first. Send it again only while the
+        partner promises to know the key; after that a person decides."""
+        lost = "no task under its key"
+        try:
+            if task := await self.lookup(entry):
+                return self.same_request(task, sending)
+        except PartnerUnavailable as exc:
+            lost = f"its key could not be looked up: {exc.detail}"
+        honoured, skew = self.key_terms()
+        first = self.orders.first(entry["idempotency_key"],
+                                  sent_at(entry, self.seam.timeout))
+        if honoured is None:
+            why = "the partner's terms state no key window"
+        elif seamkit.ledger.CLOCK() - first < honoured - skew:
+            return await self._send(sending, entry, key=entry["idempotency_key"])
+        else:
+            why = f"the partner's key window of {honoured} s has run out"
+        raise PartnerUnavailable(self.seam.name, f"may have been sent: {lost}, and {why}")
+
+    def same_request(self, task: Task, sending: Mapping[str, Any]) -> Task:
+        """The task a key opened, if it was opened for what this claim asks now."""
+        first = get_data_parts(task.history[0].parts) if task.history else []
+        if first and first[0] != get_data_parts(new_data_message(dict(sending)).parts)[0]:
+            raise PartnerRejected(self.seam.name, "the job's key opened a task for "
+                                  "another request", task.id)
+        return task
 
     def purpose(self, data: Mapping[str, Any], key: str | None,
                 link: Mapping[str, Any] | None) -> str:
@@ -628,11 +670,19 @@ class RemoteAgentNode:
         self.log(record(state=f"{len(found)} tasks"))
         return found
 
-    def intend(self) -> LedgerEntry:
-        """The first version of this seam's entry: nothing sent yet, a key minted."""
+    def intend(self, state: Mapping[str, Any] = {}) -> LedgerEntry:
+        """The first version of this seam's entry: nothing sent yet, the job named.
+
+        A job that commits something has one key for the claim, whichever thread runs
+        it; any other has one for each thread, and a new one outside a thread.
+        """
+        within = "" if self.seam.commits else thread_of() or uuid.uuid4().hex
+        key = job_key(state, self.seam.name, self.seam.skill, within)
+        self.orders.write(key)
         return {**intended(self.seam.name, self.seam.skill,
                            card_digest(self.partner.card), self.authority(),
                            self.partner.release),
+                "idempotency_key": key,
                 "terms": terms_digest(self.partner, self.seam.skill),
                 "behaviour": self.partner.behaviour.get(self.seam.skill, "")}
 
@@ -752,8 +802,12 @@ class RemoteAgentNode:
             dict(data), role=Role.ROLE_USER,
             context_id=(link or {}).get("context_id") or None,
             task_id=(link or {}).get("task_id") or None)
+        first = False
         if key:  # the sender chooses a message's id; ours is the ledger's key
             message.message_id = key
+            if self.seam.commits:  # in the book before it is on the wire
+                first = not self.orders.has_left(key)
+                self.orders.leaves(key, seamkit.ledger.CLOCK())
         # A2A messages carry no skill field; the skill id travels in metadata.
         message.metadata.update({"skill": self.seam.skill})
         task_key = key or str((link or {}).get("idempotency_key", ""))
@@ -766,7 +820,12 @@ class RemoteAgentNode:
             inject(message.metadata)  # the trace context crosses in the message
             if key and (parent := traceparent(span)):
                 self.traces[key] = parent  # the ledger entry keeps it
-            return await self._exchange(message, data, key)
+            try:
+                return await self._exchange(message, data, key)
+            except DelegationRefused:  # here or at the partner's door: no task was opened
+                if first and key:
+                    self.orders.never_left(key)
+                raise
 
     async def _exchange(self, message: Message, data: Mapping[str, Any],
                         key: str | None) -> Task:

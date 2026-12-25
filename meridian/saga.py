@@ -64,6 +64,7 @@ from seamkit.remote import (
     connect,
     log_crossing,
 )
+from seamkit.runs import saved_first
 from seamkit.saga import HOUR, Compensator, SagaPlan, SagaStep, UndoAuth, held_to_plan
 from seamkit.trust import PartnerTrust
 
@@ -214,7 +215,7 @@ def build_saga_graph(workers: Mapping[str, Node], undo: Compensator | None,
         targets.append(COMPENSATE)
     graph.add_edge(START, "claims_intake")
     graph.add_conditional_edges("claims_intake", next_step, targets)
-    return graph.compile(checkpointer=checkpointer or InMemorySaver())
+    return saved_first(graph.compile(checkpointer=checkpointer or InMemorySaver()))
 
 
 async def build_saga(partners: A2APartners,

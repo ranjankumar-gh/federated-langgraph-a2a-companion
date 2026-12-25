@@ -188,7 +188,8 @@ async def test_an_unproven_skill_may_not_decide_over_its_ceiling() -> None:
         await graph.ainvoke(sideswipe(), thread("sideswipe, unproven"))
     for n in range(19):  # with the sideswipe's clean answer, 20 under this card
         await graph.ainvoke(clean_claim(), thread(f"clean-{n}"))
-    out = await graph.ainvoke(sideswipe(), thread("sideswipe, proven"))
+    # The same claim number as the clean ones, and another payment: another job
+    out = await graph.ainvoke({**sideswipe(), "job": "2"}, thread("sideswipe, proven"))
     assert (out["repair_estimate"], out["decision"]) == (6_000.0, "paid")
 
 

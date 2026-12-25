@@ -200,17 +200,19 @@ class MeridianIssuer:
         return (root,)
 
     def approve(self, session: Session | str, task_id: str, claim: str, amount: float,
-                asked: str) -> Approval:
+                asked: str, approved: bool = True) -> Approval:
         """Chapter 10: the approver's own session in, a signed approval out.
 
         The issuer names the person and her role from its own records; nothing she
-        types reaches either field.
+        types reaches either field. `approved` is what she decided, and it is signed.
         """
         if session not in self.sessions:
             raise DelegationRefused("claims", "unknown or ended session")
         subject, _ = self.sessions[session]
         return sign_approval(Approval(ISSUER, subject, ROLES.get(subject, ""), task_id,
-                                      claim, amount, asked), self.key)
+                                      claim, amount, asked,
+                                      decision="yes" if approved else "no",
+                                      at=self.now()), self.key)
 
     def revoke(self, subject: str, at: float) -> RevocationList:
         """Suspend a person: end her sessions, drop her cached roots, sign a list."""

@@ -143,6 +143,8 @@ class Expectations:
     # its key up first, on a partner that honours none (a crash between send and record)
     retry: RetryPolicy = NO_RETRY
     lookup: bool = False
+    # A task here changes something at the partner that must happen once per job
+    commits: bool = False
     # Chapter 14: the seam's breaker and its degraded mode; None keeps no breaker
     breaker: BreakerPolicy | None = None
     # Chapter 15: the protocol versions this seam speaks, newest first (() takes the
@@ -515,6 +517,7 @@ def load_expectations(path: Path) -> Expectations:
         backstop_seconds=(int(raw["backstop_seconds"])
                           if "backstop_seconds" in raw else None),
         retry=_policy(raw.get("retry", {})), lookup=bool(raw.get("lookup", False)),
+        commits=bool(raw.get("commits", False)),
         breaker=_breaker(raw["breaker"]) if "breaker" in raw else None,
         protocols=tuple(str(p) for p in raw.get("protocols", [])),
         notice_days=int(raw["notice_days"]) if "notice_days" in raw else None,
@@ -591,7 +594,7 @@ def seam_spec(expects: Expectations) -> "SeamSpec":
                     timeout=expects.slo_seconds, shapes=dict(expects.reads),
                     rules=rules_of(expects), roles=expects.roles,
                     wait_seconds=expects.wait_seconds, retry=expects.retry,
-                    lookup=expects.lookup)
+                    lookup=expects.lookup, commits=expects.commits)
 
 
 def args_model(skill_id: str, skill: SkillTerms) -> type[BaseModel]:

@@ -116,7 +116,7 @@ async def test_a_held_result_dies_with_a_cancel() -> None:
     await at.stored("TASK_STATE_AUTH_REQUIRED")
     ended = await at.call("CancelTask", {"id": at.task}, at.fresh())
     assert result(ended)["status"]["state"] == "TASK_STATE_CANCELED"
-    assert at.risk.executor.done == {}
+    assert at.risk.executor.undelivered == {}
 
 
 async def test_claims_renews_a_screening_that_outlived_its_chain() -> None:
@@ -136,4 +136,4 @@ async def test_claims_renews_a_screening_that_outlived_its_chain() -> None:
     out = await graph.ainvoke(suspect_claim(), thread("late"))
     assert out["fraud_score"] == 82 and out["decision"] == "refer"
     assert out["ledger"]["fraud_screening"]["state"] == "completed"
-    assert at.runs() == 2 and at.risk.executor.done == {}
+    assert at.runs() == 2 and at.risk.executor.undelivered == {}

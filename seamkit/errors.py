@@ -24,6 +24,11 @@ class TaskUnfinished(SeamError):
     """The partner returned a task still submitted or working: no answer yet."""
 
 
+class QuestionClosed(SeamError):
+    """An answer came for a question that is no longer open: its task has ended, or the
+    question was answered already. Nothing is done on such an answer."""
+
+
 class PartnerNeedsInput(SeamError):
     """The partner paused for input this seam has no way to supply."""
 

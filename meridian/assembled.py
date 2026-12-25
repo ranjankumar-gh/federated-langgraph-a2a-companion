@@ -196,7 +196,9 @@ class Assembled:
         for claim in claims or three_claims():
             self.runs += 1
             tid = f"{claim['claim_id']}-{self.runs}"
-            state = await self.graph.ainvoke(claim, thread(tid))
+            # Each pass stands for another claim of the same kind, so another job
+            state = await self.graph.ainvoke({**claim, "job": str(self.runs)},
+                                             thread(tid))
             if "__interrupt__" in state:  # Finance asks Claims' claims manager first
                 asked = state["__interrupt__"][0].value
                 try:

@@ -18,7 +18,7 @@ wires one, which is the mistake the stop drill keeps as a test.
 """
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from seamkit.breaker import SeamBreaker
 from seamkit.ledger import TERMINAL
@@ -42,15 +42,31 @@ class Stop:
 
 @dataclass
 class PartnerStops:
-    """The stops in force, over the breakers of the caller's process."""
+    """The stops in force, over the breakers of the caller's process.
+
+    A stop is a person's decision, so it outlives the process: `stopped` is a dict that
+    a server keeps in a file (seamkit.store), and every stop in it is pinned again when
+    the process starts.
+    """
 
     breakers: Mapping[str, SeamBreaker]  # seam -> its breaker, forward seams only
     stopped: dict[str, Stop] = field(default_factory=dict)  # owner -> its stop
 
+    def __post_init__(self) -> None:
+        for stop in self.stopped.values():
+            for breaker in self.breakers.values():
+                if breaker.owner == stop.owner:
+                    breaker.pin(stop.name, stop.at)
+
+    def strictest(self, stop: Stop) -> Stop:
+        """A second stop never makes the first one milder; only a release ends it."""
+        first = self.stopped.get(stop.owner)
+        return replace(stop, unwind=True) if first and first.unwind else stop
+
     async def stop(self, stop: Stop, queue: WakeQueue,
                    threads: Iterable[str]) -> list[str]:
         """Close the forward door to one owner; ring every thread with work there."""
-        self.stopped[stop.owner] = stop
+        self.stopped[stop.owner] = stop = self.strictest(stop)
         seams = [s for s, b in self.breakers.items() if b.owner == stop.owner]
         for seam in seams:  # no send opens work at the owner from here on
             self.breakers[seam].pin(stop.name, stop.at)

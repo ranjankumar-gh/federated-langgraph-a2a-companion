@@ -103,6 +103,10 @@ async def retrying(call: Callable[[], Awaitable[T]], kind: str, policy: RetryPol
     while True:
         if attempt:  # an attempt was lost: wait before the next one
             await sleep(backoff(policy, attempt, last))
+            # A partner may ask for hours: the promise can run out during the wait
+            if why := refuse_retry(policy, kind, last, attempt, key_seconds,
+                                   skew_seconds, first_sent, clock(), held()):
+                raise PartnerUnavailable(last.seam, f"not made again: {why}") from last
         try:
             return await call()
         except SeamError as exc:

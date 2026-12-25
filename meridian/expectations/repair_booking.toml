@@ -4,6 +4,7 @@ seam = "repair_booking"
 owner = "Northgate"
 skill = "book_repair"
 sends = ["claim_id", "damaged_parts"]
+commits = true  # a shop is booked: one order per job, whichever run or thread asks
 auth = ["mtls", "delegation"]
 skew_seconds = 30
 revocation_seconds = 120  # the longest a revoked chain may act at Northgate

@@ -34,7 +34,6 @@ from seamkit.contract import NO_CROSSING, check
 from seamkit.drill import Clock
 from seamkit.errors import (
     ContractBreach,
-    PartnerFailed,
     PartnerNeedsInput,
     TaskUnfinished,
     WaitExpired,
@@ -183,8 +182,9 @@ async def test_finance_refuses_an_answer_that_does_not_prove_who_approved(
     asked = {**asked_of(await graph.ainvoke(clean_claim(), thread("c1"))), **change}
     answer = ({"approved": True} if who == "bare" else meridian.approval(
         LEAD_SESSION if who == "lead" else MANAGER_SESSION, asked))
-    with pytest.raises(PartnerFailed):
-        await graph.ainvoke(Command(resume=answer), thread("c1"))
+    out = await graph.ainvoke(Command(resume=answer), thread("c1"))
+    assert asked_of(out)["refused"]  # the question stays open for the right person
+    assert meridian.finance.executor.waiting == {}  # and never went on to Finance's own
     assert meridian.finance.paid == []
 
 
@@ -371,7 +371,7 @@ def started(fed: Federation) -> int:
     return len([r for r in fed.partners.finance.executor.received if not r["resumed"]])
 
 
-async def test_a_fork_from_before_the_payment_pays_again() -> None:
+async def test_a_fork_from_before_the_payment_gets_the_first_payment() -> None:
     fed = Federation()
     graph, before = await paid_thread(fed, "f1")
     past: RunnableConfig = {"configurable": {**thread("f1")["configurable"],
@@ -379,7 +379,8 @@ async def test_a_fork_from_before_the_payment_pays_again() -> None:
                                              "checkpoint_id": before}}
     out = await graph.ainvoke(None, past)  # an audit replay from before the payment
     assert out["payment_ref"] == "PAY-CLM-1001-3000"
-    assert started(fed) == 2  # Finance was sent pay_claim twice, and paid twice
+    assert started(fed) == 1  # the job's key found the payment already made
+    assert len(fed.partners.finance.paid) == 1
 
 
 async def test_the_fork_guard_carries_the_ledger_and_reads_the_task() -> None:
