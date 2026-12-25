@@ -134,6 +134,18 @@ def admit(answer: Mapping[str, Any], rules: Mapping[str, IngressRule], seam: str
     return Admitted(update, tags, findings)
 
 
+def only_too_long(answer: Mapping[str, Any], rules: Mapping[str, IngressRule]) -> bool:
+    """Is the length of its text the one thing wrong with an answer `admit` refused? Text
+    is refused for nothing else, so the rest of the answer is held to its rules alone."""
+    rest = {name: value for name, value in answer.items()
+            if name in rules and rules[name].kind == "value"}
+    try:
+        admit(rest, rules, "", "", "")
+    except MalformedAnswer:
+        return False
+    return True
+
+
 def own() -> Provenance:
     """The tag of a field the caller holds itself: no partner's answer wrote it."""
     return Provenance(seam="", task_id="", release="", kind="value", derived_from=[])
@@ -323,5 +335,5 @@ def _shape(spec: Mapping[str, Any]) -> "Field":
 
 __all__ = ["Admitted", "IngressRule", "Kind", "Provenance", "UntrustedEgress", "admit",
            "clean", "derive", "egress", "log_findings", "merge_provenance",
-           "own", "quote", "replies_of", "rule_for", "rules_of", "signals", "tag", "unfit_reply",
-           "withhold"]
+           "only_too_long", "own", "quote", "replies_of", "rule_for", "rules_of",
+           "signals", "tag", "unfit_reply", "withhold"]

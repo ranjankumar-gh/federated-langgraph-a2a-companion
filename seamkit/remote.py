@@ -22,6 +22,10 @@ cleaned, capped and admitted as text, and the tool shape hands a model values on
 partner's question and a refusal reason are cleaned and capped before a person or a
 log sees them.
 
+Since v1.1 a text over its cap refuses that one answer, and nothing more: it is no sign
+that the skill's other answers are wrong. The answer counts neither as clean nor as
+malformed. Every other malformed answer suspends the skill.
+
 Since Chapter 12, a send whose answer was lost is sent again under the same key, but
 only while the partner's terms honour that key and the seam's retry policy allows it.
 Otherwise the node looks the key up in the partner's task list, and adopts the task it
@@ -94,6 +98,7 @@ from seamkit.ingress import (
     admit,
     egress,
     log_findings,
+    only_too_long,
     quote,
     tag,
     unfit_reply,
@@ -822,8 +827,9 @@ class RemoteAgentNode:
         try:
             admitted = admit(mapped, self.seam.rules, self.seam.name, task.id,
                              self.partner.release if self.partner else "")
-        except MalformedAnswer:  # a refused field is a malformed answer: it counts
-            self._observe(task.id, clean=False)
+        except MalformedAnswer:  # a refused field is a malformed answer: it counts,
+            if not only_too_long(mapped, self.seam.rules):  # unless a text was too long
+                self._observe(task.id, clean=False)
             raise
         self._observe(task.id, clean=True)
         log_findings(self.seam.name, task.id, admitted.findings)

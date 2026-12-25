@@ -102,10 +102,15 @@ def test_text_over_its_cap_is_refused_never_truncated() -> None:
 
 
 async def test_a_refused_field_counts_against_the_trust_gradient() -> None:
-    partners = A2APartners(northgate=NorthgatePartner(notes={"CLM-1001": "x" * 700}))
-    fed = Federation(partners)
+    """A value outside its choices. A text over its cap has counted neither way since
+    v1.1 (tests/test_v11_review2_trust.py)."""
+    seam = SEAMS["repair_estimate"]
+    assert seam.rules is not None
+    closed = replace(seam, rules={**seam.rules, "estimate_notes": IngressRule(
+        "estimate_notes", "value", choices=("no supplement",))})
+    fed = Federation(the_incident(), seams={**SEAMS, "repair_estimate": closed})
     graph = await fed.graph()
-    with pytest.raises(MalformedAnswer, match="700 characters, over its 600"):
+    with pytest.raises(MalformedAnswer, match="estimate_notes is not a closed value"):
         await graph.ainvoke(clean_claim(), thread("g8"))
     assert "suspended" in fed.connections["repair_estimate"].refuses("estimate_repair")
 

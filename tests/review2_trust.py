@@ -42,53 +42,6 @@ def clock(monkeypatch: pytest.MonkeyPatch) -> Iterator[Clock]:
 
 # One malformed answer ------------------------------------------------------------------
 
-async def test_one_shops_long_note_does_not_stop_every_other_claim(clock: Clock) -> None:
-    """A shop writes 601 characters where Claims takes 600. That claim needs a person.
-    Every other claim's estimate is as good as it was."""
-    partners = A2APartners(northgate=NorthgatePartner(
-        now=clock, notes={"CLM-1001": "The bumper is scratched. " * 25}))
-    fed = Federation(partners)
-    graph = await fed.graph()
-    with pytest.raises(SeamError, match="over its 600"):
-        await graph.ainvoke(clean_claim(), thread("long"))
-    other: ClaimState = {**clean_claim(), "claim_id": "CLM-1002"}
-    out = await graph.ainvoke(other, thread("other"))
-    assert out["decision"] == "paid"
-
-
-async def test_a_lost_payment_is_recorded_once_the_skill_is_trusted_again(
-        clock: Clock) -> None:
-    """The seam of C and D: paid, the answer lost, and the skill suspended by another
-    claim's answer. The claim may wait, and may not end wrong."""
-    meridian = Meridian(clock)
-    graph = await meridian.graph()
-    meridian.pay.drops, meridian.pay.down_after_drop = 1, True
-    with pytest.raises(SeamError):
-        await graph.ainvoke(SMALL, thread("lost"))
-    meridian.pay.down = False
-    record = meridian.connections[PAY].record("pay_claim")
-    record.malformed.add("another")
-    for _ in range(2):
-        with pytest.raises(CardUntrusted):
-            await graph.ainvoke(None, thread("lost"))
-    assert "decision" not in (await graph.aget_state(thread("lost"))).values
-    record.malformed.clear()
-    clock.advance(3 * 24 * 3600)  # and Finance's key window has run out meanwhile
-    out = await graph.ainvoke(None, thread("lost"))
-    assert out["decision"] == "paid" and len(meridian.finance.paid) == 1
-
-
-async def test_a_suspended_forward_skill_does_not_stop_its_undo(clock: Clock) -> None:
-    from meridian.saga import reopen
-    saga = Saga(clock)
-    graph = await saga.graph()
-    await saga.paid(graph, "one")
-    saga.nodes[PAY].partner.record("pay_claim").malformed.add("another")
-    saga.nodes[BOOKING].partner.record("book_repair").malformed.add("another")
-    out = await reopen(graph, thread("one"), prior_claims=3)
-    assert (out["undone"][PAY], out["undone"][BOOKING]) == ("compensated",) * 2
-
-
 async def test_a_suspended_skill_is_given_no_fresh_authority(clock: Clock) -> None:
     """Finance waits on a fresh chain to use its approver's yes. pay_claim is suspended
     meanwhile. The gate renews before the node asks the trust policy: Finance pays on
