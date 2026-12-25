@@ -115,18 +115,4 @@ class Desk:
 
 # Restores ------------------------------------------------------------------------------
 
-async def test_a_restore_does_not_bring_back_a_cancelled_payment(clock: Clock) -> None:
-    desk = Desk(clock)
-    one = await desk.ordered(3_000.0, "k1")
-    await desk.manager_says_yes(one)
-    last_night = desk.finance.backup()
-    back = await handler_of(desk.finance).on_cancel_task(
-        CancelTaskRequest(id=one.id), nobody())
-    assert back and seamkit.ledger.state_name(back.status.state) == "canceled"
-    desk.finance.restore(last_night)
-    with contextlib.suppress(SeamError):
-        await desk.finance.approve(one.id, FA_12)
-    assert desk.finance.paid == []
-
-
 # Keys ----------------------------------------------------------------------------------

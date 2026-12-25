@@ -105,7 +105,8 @@ async def test_two_orders_at_once_in_one_conversation_pay_only_what_was_approved
     slow_store(desk)
     one, two = await asyncio.gather(desk.ordered(3_000.0, "k1", context),
                                     desk.ordered(9_000.0, "k2", context))
-    asking = [t for t in (one, two) if t.status.state == TaskState.TASK_STATE_INPUT_REQUIRED]
+    asking = [t for t in (one, two)
+              if t.status.state == TaskState.TASK_STATE_INPUT_REQUIRED]
     for task in asking:
         await desk.manager_says_yes(task)
     for task in asking:

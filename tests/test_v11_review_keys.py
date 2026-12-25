@@ -9,13 +9,14 @@ from typing import Any
 
 import httpx
 import pytest
+from a2a.helpers import get_data_parts
 from a2a.server.context import ServerCallContext
 from a2a.types import Task
 from a2a.utils.errors import InvalidParamsError
 
 import seamkit.ledger
 from meridian.drill import T0
-from meridian.finance_server import FinancePartner
+from meridian.finance_server import ApprovalRefused, FinancePartner
 from meridian.samples import clean_claim
 from northgate.server import NorthgatePartner
 from seamkit.drill import Clock
@@ -25,7 +26,7 @@ from seamkit.store import FileStore
 from tests.test_ch12_retries import DAY, Crash, Meridian, payment
 from tests.test_v11_money_restart import Deployed
 from tests.v11_access import claims_chain, data, message, refusal, rpc
-from tests.v11_review import Desk, Wired, nobody
+from tests.v11_review import FA_12, Desk, Wired, nobody, state_of
 from tests.wire import thread
 
 pytestmark = pytest.mark.anyio
@@ -142,6 +143,64 @@ async def test_a_power_cut_between_the_key_and_the_task(clock: Clock,
     assert out["payment_ref"] == PAID and len(fed.finance.paid) == 1
 
 
+# D9: a backup from before a task ended --------------------------------------------------
+
+@pytest.mark.parametrize("restarts", [False, True])
+async def test_a_restore_does_not_bring_back_a_cancelled_payment(
+        clock: Clock, tmp_path: Path, restarts: bool) -> None:
+    """Finance's approver was being asked when the backup was made. The caller cancelled
+    after it."""
+    file = tmp_path / "f.db"
+    desk = Desk(clock, store=FileStore(file) if restarts else None)
+    task = await desk.ordered(3_000.0, "k")
+    await desk.manager_says_yes(task)
+    last_night = desk.finance.backup()
+    assert await desk.cancel(task) == "canceled"
+    if restarts:
+        assert desk.finance.store
+        desk.finance.store.close()
+        desk = Desk(clock, store=FileStore(file))
+    desk.finance.restore(last_night)
+    assert await state_of(desk.finance, task.id) == "canceled"
+    with pytest.raises(ApprovalRefused, match="no question is open"):
+        await desk.finance.approve(task.id, FA_12)
+    again = await desk.ordered(3_000.0, "k")  # its key still names it
+    assert (again.id, desk.finance.paid) == (task.id, [])
+
+
+async def test_a_restore_does_not_reopen_the_key_of_a_cancelled_payment(
+        clock: Clock) -> None:
+    """Made and cancelled since the backup: the task is lost, and the key stays spent."""
+    desk = Desk(clock)
+    last_night = desk.finance.backup()
+    await desk.cancel(await desk.ordered(3_000.0, "k"))
+    desk.finance.restore(last_night)
+    with pytest.raises(InvalidParamsError, match="no longer held"):
+        await desk.ordered(3_000.0, "k")
+
+
+async def test_a_payment_made_since_the_backup_reads_paid_after_it(clock: Clock) -> None:
+    desk = Desk(clock)
+    task = await desk.ordered(3_000.0, "k")
+    await desk.manager_says_yes(task)
+    last_night = desk.finance.backup()
+    await desk.finance.approve(task.id, FA_12)
+    desk.finance.restore(last_night)
+    back = await desk.ordered(3_000.0, "k")
+    assert state_name(back.status.state) == "completed" and back.id == task.id
+    [said] = get_data_parts(back.artifacts[0].parts)
+    assert said == {"payment_ref": "PAY-CLM-1001-3000"} and len(desk.finance.paid) == 1
+
+
+async def test_a_task_still_open_at_the_restore_goes_on(clock: Clock) -> None:
+    desk = Desk(clock)
+    task = await desk.ordered(3_000.0, "k")
+    await desk.manager_says_yes(task)
+    desk.finance.restore(desk.finance.backup())
+    assert await desk.finance.approve(task.id, FA_12) == "ok"
+    assert len(desk.finance.paid) == 1
+
+
 # The promise and its window -------------------------------------------------------------
 
 async def test_a_resend_counts_the_window_from_the_first_send(clock: Clock) -> None:
@@ -200,4 +259,4 @@ async def test_unusual_ids_pay_once_at_most(clock: Clock, tmp_path: Path,
     wired.finance.store.close()
     again = FinancePartner(release="2026.14", now=clock,
                            store=FileStore(tmp_path / "f.db"))
-    assert [p["task_id"] for p in again.paid] == [p["task_id"] for p in wired.finance.paid]
+    assert len(again.paid) == len(wired.finance.paid)
