@@ -186,6 +186,11 @@ def receiver(key: bytes, queue: WakeQueue, limit: RateLimit,
     `flood` puts a breaker per seam behind the rate limit (Chapter 14): a partner that
     keeps hitting the limit has every push dropped unread while it is open, and the
     seam's backstop poll finds whatever those pushes were for.
+
+    The token is looked at before anything is counted (v1.1): the partner's name comes
+    from the address, so anybody could use up its turns, or open its breaker, with junk.
+    Each piece of junk still costs one look at the ledger, so what stands in front of
+    this endpoint limits all callers together.
     """
 
     async def verify(request: Request) -> JSONResponse:
@@ -196,18 +201,19 @@ def receiver(key: bytes, queue: WakeQueue, limit: RateLimit,
             log(PushRecord(seam, thread, claimed, status, verdict))
             return JSONResponse({"verdict": verdict}, status_code=status)
 
+        entry = await queue.entry(thread, seam)
+        token = request.headers.get(TOKEN_HEADER, "")
+        if (entry is None or not token.isascii()
+                or not rings_for(key, entry, token)):  # 1. this task's token
+            return answer(401, "token")
         guard = (flood or {}).get(seam)
         if guard and (why := guard.allow(limit.now())):  # Chapter 14: a flood, held
             return answer(503, f"breaker {why}")
-        allowed = limit.allow(seam)  # 1. per partner, before any work is done
+        allowed = limit.allow(seam)  # 2. per partner: only its own pushes count
         if guard:  # a push over the limit counts against the partner
             guard.observe(not allowed, limit.now())
         if not allowed:
             return answer(429, "rate limited")
-        entry = await queue.entry(thread, seam)
-        token = request.headers.get(TOKEN_HEADER, "")
-        if entry is None or not rings_for(key, entry, token):  # 2. this task's token
-            return answer(401, "token")
         if entry["task_id"] and claimed != entry["task_id"]:  # 3. the task we sent
             return answer(404, "task")
         if entry["state"] in TERMINAL:  # final in the ledger: nothing left to read
