@@ -34,34 +34,39 @@ def job_key(state: Mapping[str, Any], seam: str, skill: str, within: str = "") -
                       f"{seam}/{skill}")
 
 
+NOT_YET = 0.0
+
+
 @dataclass
 class OrderBook:
     """What this caller has ordered, by key, and when each was first about to leave."""
 
+    # key -> when it was first about to leave; NOT_YET if only its intent was written.
+    # A key that is not here at all is another book's, and may have left.
     orders: MutableMapping[str, float] = field(default_factory=dict)
-    # Keys this process wrote an intent for and has not sent yet. A restart forgets
-    # them, which errs the right way: the entry it finds is then asked about first.
-    fresh: set[str] = field(default_factory=set)
 
     def write(self, key: str) -> None:
-        self.fresh.add(key)
+        self.orders.setdefault(key, NOT_YET)
 
     def leaves(self, key: str, now: float) -> None:
         """The request is about to go out: from here on it may have arrived."""
-        self.fresh.discard(key)
-        self.orders.setdefault(key, now)
+        if not self.has_left(key):
+            self.orders[key] = now
 
     def never_left(self, key: str) -> None:
         """The first send of this key was refused before anything was done with it."""
-        self.orders.pop(key, None)
-        self.fresh.add(key)
+        self.orders[key] = NOT_YET
+
+    def has_left(self, key: str) -> bool:
+        """A send of this key is on record here."""
+        return self.orders.get(key, NOT_YET) != NOT_YET
 
     def may_have_left(self, key: str) -> bool:
-        return key in self.orders or key not in self.fresh
+        return self.orders.get(key) != NOT_YET
 
     def first(self, key: str, otherwise: float) -> float:
         """When the first send can have left: the earliest anybody here knows of."""
-        return min(self.orders.get(key, otherwise), otherwise)
+        return min(self.orders[key], otherwise) if self.has_left(key) else otherwise
 
 
 __all__ = ["OrderBook", "job_key"]

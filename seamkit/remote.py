@@ -806,7 +806,7 @@ class RemoteAgentNode:
         if key:  # the sender chooses a message's id; ours is the ledger's key
             message.message_id = key
             if self.seam.commits:  # in the book before it is on the wire
-                first = key not in self.orders.orders
+                first = not self.orders.has_left(key)
                 self.orders.leaves(key, seamkit.ledger.CLOCK())
         # A2A messages carry no skill field; the skill id travels in metadata.
         message.metadata.update({"skill": self.seam.skill})
