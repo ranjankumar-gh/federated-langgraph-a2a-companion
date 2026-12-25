@@ -384,6 +384,10 @@ tests/test_ch16_contracts.py`.
   the A2A message's metadata (`inject`); the partner's own span, a new trace with a link to
   the caller's (`served`). The companion depends on the OpenTelemetry API and SDK; the
   tests export spans to memory, and nothing is traced until a tracer provider is set.
+  The A2A SDK opens spans of its own too. The tests turn those off with
+  `OTEL_INSTRUMENTATION_A2A_SDK_ENABLED=false`: with SDK 1.0 and OpenTelemetry 1.45.1, a
+  process that drops a handler with tasks still open can wait for itself for ever, if
+  Python's garbage collector closes them while OpenTelemetry hands out a tracer.
 - `seamkit/receipt.py`: `ReceiptHalf`, `SeamReceipt`, `digest` (sha256 over RFC 8785 JSON
   and a per-task nonce), `close` (checks the partner's half against Claims'),
   `ReceiptMismatch`, `Receipts` (what a node needs to cut them), and `ReceiptLog`
