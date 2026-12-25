@@ -272,6 +272,9 @@ class Verified:
     # v1.1: the guard's record of the task this request opens, called with its id and its
     # conversation's before any work on it starts; None on a chain no guard is holding a request for
     opens: Callable[[str, str], None] | None = field(default=None, compare=False, repr=False)
+    # v1.1: what this chain sees of a task in a list: "all", "bare" (that its workload
+    # sent it, and nothing it says) or "" (nothing, not even that it exists)
+    sees: Callable[[str], str] | None = field(default=None, compare=False, repr=False)
 
     @property
     def scope(self) -> Link:
@@ -490,8 +493,8 @@ class Guard:
                     named, verified):
                 return verified
             raise DelegationRevoked(self.me, why)
-        if method == LISTS:
-            return verified
+        if method == LISTS:  # the handler lists only what this chain sees
+            return replace(verified, sees=partial(self._sees, verified))
         if method not in SENDS:  # a read, a cancel: bound to the task
             self._owned(named, verified)
             return verified
@@ -555,6 +558,15 @@ class Guard:
         if task_id in verified.scope.tasks or (subject == verified.subject and ordered):
             return claim
         raise TaskHidden(task_id)
+
+    def _sees(self, verified: Verified, task_id: str) -> str:
+        if self.holders.get(task_id) != verified.holder:
+            return ""
+        try:
+            self._owned(task_id, verified)
+        except TaskHidden:
+            return "bare"
+        return "all"
 
     def _opened(self, verified: Verified, claim: str, skill: str, task_id: str,
                 context_id: str) -> None:

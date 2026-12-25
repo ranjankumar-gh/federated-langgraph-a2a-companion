@@ -29,7 +29,7 @@ import time
 from collections.abc import AsyncGenerator, Callable, Mapping, MutableMapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 
 import httpx
 from a2a.server.context import ServerCallContext
@@ -59,10 +59,13 @@ from a2a.types import (
     AgentInterface,
     AgentSkill,
     GetTaskRequest,
+    ListTasksRequest,
+    ListTasksResponse,
     Message,
     SendMessageRequest,
     Task,
     TaskArtifactUpdateEvent,
+    TaskStatus,
     TaskStatusUpdateEvent,
 )
 from a2a.utils.errors import InvalidParamsError
@@ -164,6 +167,21 @@ def caller_of(call: ServerCallContext) -> str:
     the user. A key is its customer's own: two companies may each have a "claims"."""
     verified = verified_of(call)
     return verified.holder if verified else call.user.user_name
+
+
+def bare(task: Task) -> Task:
+    """A task without anything it says: that it is there, its state, and the key and
+    skill of the message that opened it, which is how a lost send is looked up."""
+    said = Task(id=task.id, context_id=task.context_id,
+                status=TaskStatus(state=task.status.state))
+    if task.status.HasField("timestamp"):
+        said.status.timestamp.CopyFrom(task.status.timestamp)
+    if task.history:
+        first = task.history[0]
+        opened = said.history.add(message_id=first.message_id, role=first.role)
+        if "skill" in first.metadata:
+            opened.metadata["skill"] = first.metadata["skill"]
+    return said
 
 
 class OwnedFromTheStart(SimpleRequestContextBuilder):
@@ -300,6 +318,28 @@ class KeyedHandler(DefaultRequestHandler):
         if task is None or self.countersigner is None:
             return task
         return self.countersigner.stamp(task)
+
+    async def on_list_tasks(self, params: ListTasksRequest,
+                            context: ServerCallContext) -> ListTasksResponse:
+        """Behind a guard, only what the caller's chain sees (v1.1): the SDK pages and
+        trims a store that holds nothing else, so no count or cursor says more."""
+        verified = verified_of(context)
+        if verified is None:  # no guard in front: nobody to tell the tasks apart by
+            return cast(ListTasksResponse, await super().on_list_tasks(params, context))
+        if verified.sees is None:
+            raise InvalidParamsError(message="no guard says which tasks are the caller's")
+        own, token = InMemoryTaskStore(), ""
+        while True:
+            page = await self.task_store.list(
+                ListTasksRequest(page_size=100, page_token=token), context)
+            for task in page.tasks:
+                if seen := verified.sees(task.id):
+                    await own.save(task if seen == "all" else bare(task), context)
+            if not (token := page.next_page_token):
+                break
+        lister = DefaultRequestHandler(agent_executor=self.agent_executor, task_store=own,
+                                       agent_card=self._agent_card)
+        return cast(ListTasksResponse, await lister.on_list_tasks(params, context))
 
     async def _keyed(self, params: SendMessageRequest,
                      context: ServerCallContext) -> Message | Task:
