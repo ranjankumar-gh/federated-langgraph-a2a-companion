@@ -248,6 +248,22 @@ async def test_finance_keeps_the_key_whatever_the_first_send_came_to(
     assert finance.paid == [] and len(finance.executor.received) == 1
 
 
+@pytest.mark.parametrize("lost", [False, True])
+async def test_a_restore_from_backup_does_not_forget_a_payments_key(
+        clock: Clock, lost: bool) -> None:
+    meridian = Meridian(clock)
+    last_night = meridian.finance.backup()
+    graph = await meridian.graph()
+    if lost:  # the answer never came: the entry is unknown, and would be sent again
+        meridian.pay.drops, meridian.pay.down_after_drop = 1, True
+    await pays(graph, "one")
+    meridian.pay.down = False
+    meridian.finance.restore(last_night)  # the task and the key index go back
+    ends = await pays(graph, "one" if lost else "two", None if lost else SMALL)
+    assert ends == "PartnerRejected"  # Finance knows the key, and has lost its task
+    assert len(meridian.finance.paid) == 1
+
+
 # B7: an entry that may have been sent is asked about first ----------------------------
 
 @pytest.mark.parametrize("release", ["2026.11", "2026.14"])

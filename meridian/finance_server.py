@@ -372,12 +372,15 @@ class FinancePartner:
                       dict(self.executor.waiting))
 
     def restore(self, backup: "Backup") -> None:
-        """Restore from backup. The records go back; payments already made do not."""
+        """Restore from backup. The records go back; payments already made do not, and
+        neither do their keys: a repeat of one is refused, because its task is lost."""
+        spent = {index: kept for index, kept in self.keys.items()
+                 if self._made(kept.task)}
         held = self._held_tasks()
         held.clear()
         held.update(copy.deepcopy(backup.tasks))
         self.keys.clear()
-        self.keys.update(backup.keys)
+        self.keys.update({**backup.keys, **spent})
         saver = self.checkpointer
         stores: tuple[dict[Any, Any], ...] = (saver.storage, saver.writes, saver.blobs)
         for live, kept in zip(stores, copy.deepcopy(backup.checkpoints), strict=True):
