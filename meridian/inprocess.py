@@ -17,6 +17,7 @@ from langgraph.graph.state import CompiledStateGraph
 from meridian.agents import estimate_repair, pay, screen_fraud
 from seamkit.ingress import Provenance, merge_provenance
 from seamkit.ledger import LedgerEntry, merge_ledger
+from seamkit.runs import saved_first
 
 
 class ClaimState(TypedDict, total=False):
@@ -84,7 +85,7 @@ def build_graph(workers: Mapping[str, Node],
         graph.add_edge(name, "claims_intake")  # every worker reports to the hub
     graph.add_edge(START, "claims_intake")
     graph.add_conditional_edges("claims_intake", next_step, [*workers, END])
-    return graph.compile(checkpointer=checkpointer or InMemorySaver())
+    return saved_first(graph.compile(checkpointer=checkpointer or InMemorySaver()))
 
 
 def fraud_screening(state: ClaimState) -> ClaimState:
