@@ -87,6 +87,16 @@ class Grant:
     tasks: frozenset[str] = frozenset()  # Chapter 13: a compensation's one task
 
 
+# What a chain made for a cancel grants (v1.1): one method's name in the place of a skill,
+# no field, and one hop, the link that carries it. It stands in the signed skills, so a
+# partner that has never heard of it reads the chain, and refuses any order under it.
+CANCEL = Grant(frozenset({"CancelTask"}), frozenset(), 1)
+
+
+def for_a_cancel(link: Link) -> bool:
+    return bool(CANCEL.skills & link.skills)
+
+
 # Encoding, digests and signatures -----------------------------------------------------
 
 def _body(link: Link) -> dict[str, Any]:
@@ -245,7 +255,8 @@ class DelegationAuth(httpx.Auth):
         chain = self.parent()  # the run's chain: none is a refusal, never a fallback
         claim = claim_named(request.content)  # a read names none: keep the parent's
         claims = frozenset([claim]) if claim else chain[-1].claims
-        link = mint(chain, self.key, self.owner, self.audience, self.grant_now(), claims)
+        grant = replace(CANCEL, hops=0) if for_a_cancel(chain[-1]) else self.grant_now()
+        link = mint(chain, self.key, self.owner, self.audience, grant, claims)
         request.headers[HEADER] = encode((*chain, link))
         yield request
 
@@ -493,6 +504,12 @@ class Guard:
                     named, verified):
                 return verified
             raise DelegationRevoked(self.me, why)
+        if for_a_cancel(verified.scope):  # also before the list says she is revoked
+            if method != "CancelTask":
+                raise DelegationRefused(self.me, "this chain is for a cancel alone")
+            if not self._cancels_own_task(named, verified):
+                raise TaskHidden(named)
+            return verified
         if method == LISTS:  # the handler lists only what this chain sees
             return replace(verified, sees=partial(self._sees, verified))
         if method not in SENDS:  # a read, a cancel: bound to the task

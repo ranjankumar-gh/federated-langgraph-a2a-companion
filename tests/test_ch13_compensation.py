@@ -36,6 +36,7 @@ from meridian.samples import suspect_claim
 from northgate.server import NORTHGATE_URL, NORTHGATE_V7_4, NorthgatePartner
 from seamkit.approval import encode_approval
 from seamkit.delegation import (
+    CANCEL,
     HEADER,
     Chain,
     Grant,
@@ -336,7 +337,7 @@ async def test_a_revoked_adjuster_leaves_the_compensation_its_own_link(
     # Her chain can still do one thing, cancel a task bound to her; a read is refused,
     # and it could never have asked for an undo.
     dead = saga.issuer.cancel_root(ADJUSTER)
-    link = mint(dead, KEYS["claims"], "claims", "northgate", GRANTS[BOOKING],
+    link = mint(dead, KEYS["claims"], "claims", "northgate", replace(CANCEL, hops=0),
                 frozenset({"CLM-1002"}))
     http = httpx.AsyncClient(transport=httpx.ASGITransport(
         app=as_peer(saga.northgate.app, "claims")), base_url=NORTHGATE_URL)

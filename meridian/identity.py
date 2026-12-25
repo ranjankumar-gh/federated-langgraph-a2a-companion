@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from seamkit.approval import Approval, sign_approval
-from seamkit.delegation import Chain, Grant, Link, Trust, chain_id, run_value, sign
+from seamkit.delegation import CANCEL, Chain, Grant, Link, Trust, chain_id, run_value, sign
 from seamkit.errors import DelegationRefused
 from seamkit.revocation import (
     Kept,
@@ -232,7 +232,9 @@ class MeridianIssuer:
         """A root for a revoked person, dead on the list from the moment it is minted.
 
         A guard accepts it for one call only: cancelling a task already bound to her,
-        from the workload that sent it. It can start, read, or renew nothing.
+        from the workload that sent it. It can start, read, or renew nothing, and since
+        v1.1 it says so itself: a partner whose copy of the list is a minute old doesn't
+        know that she is revoked, and took it for an ordinary root.
         """
         cut = self.revoked.get(subject)
         if cut is None:
@@ -242,7 +244,7 @@ class MeridianIssuer:
             raise DelegationRefused("claims", f"every chain for {subject} has expired")
         claims = frozenset().union(*(r.claims for r in self.issued.values()
                                      if r.subject == subject))
-        return self._root(subject, claims, expires)
+        return self._root(subject, claims, expires, CANCEL)
 
     def compensation_chain(self) -> Chain:
         """Chapter 13: the root a compensation of the run's claim is sent under."""
