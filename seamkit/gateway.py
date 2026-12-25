@@ -61,6 +61,7 @@ from seamkit.delegation import (
     Trust,
 )
 from seamkit.inventory import PROPERTIES, SeamEntry, SeamInventory
+from seamkit.jobs import OrderBook
 from seamkit.ownership import OwnershipMap, load_map
 from seamkit.receipt import ReceiptLog, Receipts
 from seamkit.remote import (
@@ -230,6 +231,10 @@ class Runtime:
     trusts: Mapping[str, Trust] = field(default_factory=dict)
     revoked: RevocationCheck | None = None
     now: Callable[[], float] = time.time
+    # What this owner has ordered (v1.1), one book for every seam. In memory it lasts as
+    # long as the process, and a claim run again after a restart is paid again: a server
+    # keeps it in a file, with OrderBook.kept(store.rows)
+    orders: OrderBook = field(default_factory=OrderBook)
 
 
 @dataclass
@@ -264,7 +269,8 @@ class Gateway:
         sc, rt, conn = self.config.seams[seam], self.runtime, self.connections[seam]
         spec, e = seam_spec(sc.expects), sc.expects
         build = rt.gate or FilteredNode
-        node = build(spec, conn, rt.log, rt.authority, policy=rt.policy)
+        node = build(spec, conn, rt.log, rt.authority, policy=rt.policy,
+                     orders=rt.orders)
         if e.breaker:
             node.breaker = SeamBreaker(seam, e.owner, e.skill, e.breaker)
         node.receipts = self._receipts(e)

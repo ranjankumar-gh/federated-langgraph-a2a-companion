@@ -54,6 +54,7 @@ from seamkit.errors import (
     SeamError,
     WaitExpired,
 )
+from seamkit.jobs import OrderBook
 from seamkit.ledger import LedgerEntry, follow_on
 from seamkit.reconcile import Finding, log_finding
 from seamkit.remote import (
@@ -254,10 +255,12 @@ async def build_saga(partners: A2APartners,
                      findings: Callable[[Finding], None] = log_finding,
                      reader: Reader = keyword_reader,
                      undoes: bool = True,
+                     orders: OrderBook | None = None,
                      ) -> tuple[SagaGraph, dict[str, RemoteAgentNode], Compensator]:
-    """Connect every seam, and build the claim graph with its compensator."""
+    """Connect every seam, and build the claim graph with its compensator. `orders` is
+    the process's book of what it has ordered; a server keeps it in a file."""
     connections, undo = await connect_saga(saga_apps(partners), http, issuer)
-    nodes = a2a_workers(connections, log, SAGA_SEAMS, issuer)
+    nodes = a2a_workers(connections, log, SAGA_SEAMS, issuer, orders=orders)
     undoer = compensator(undo, log, issuer, findings, forward=nodes)
     workers = with_review(cast(Mapping[str, Node], nodes), reviewer(reader))
     return (build_saga_graph(workers, undoer if undoes else None, checkpointer),

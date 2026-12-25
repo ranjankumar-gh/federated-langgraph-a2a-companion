@@ -1,8 +1,6 @@
-"""Second review of the v1.1 repairs: crashes, restarts and stops combined, and ordinary
-work after them. Each test states what should hold; a failing one is a finding.
-Run: pytest tests/review2_restart.py"""
+"""v1.1 after the second review: crashes, restarts and stops combined, and what each owner
+still knows after one. Whoever builds Claims, its book of orders can be kept in a file."""
 
-import asyncio
 import contextlib
 from collections.abc import Iterator, Mapping
 from pathlib import Path
@@ -17,29 +15,41 @@ import seamkit.ledger
 from meridian.assembled import AUGUST, assemble, august, thread as assembled_thread
 from meridian.containment import build_contained
 from meridian.drill import T0
-from meridian.finance_server import FINANCE_URL
-from meridian.inprocess import Node, build_graph
 from meridian.federated import with_review
+from meridian.finance_server import FINANCE_URL
+from meridian.identity import (
+    ADJUSTER_SESSION,
+    ISSUER,
+    MeridianIssuer,
+    root_of,
+    root_row,
+)
+from meridian.inprocess import Node, build_graph
 from meridian.review import keyword_reader, reviewer
+from meridian.saga import build_saga, reopen
 from meridian.samples import clean_claim
+from seamkit.delegation import chain_id
 from seamkit.drill import Clock
-from seamkit.errors import SeamError
+from seamkit.errors import JobUndone, SeamError
+from seamkit.jobs import OrderBook
 from seamkit.push import WakeQueue
+from seamkit.revocation import RevocationList, sign_list
 from seamkit.store import FileStore
 from tests.test_ch12_retries import DAY, PAY, Crash
-from tests.test_ch13_compensation import Saga
+from tests.test_ch13_compensation import BEFORE_MERGE, Saga
 from tests.test_v11_money_cancels import Deaf
 from tests.test_v11_money_stops import Stopped, stop_finance
-from tests.v11_review import FA_12
+from tests.v11_review import FA_12, standing
 from tests.wire import thread
 
 pytestmark = pytest.mark.anyio
 
-SMALL: Any = {**clean_claim(), "amount": 2_000.0}
+SMALL: Any = {**clean_claim(), "amount": 2_000.0}  # Finance pays it without asking
 
 
 @pytest.fixture(autouse=True)
 def clock(monkeypatch: pytest.MonkeyPatch) -> Iterator[Clock]:
+    """One clock for every owner: Meridian's issuer, the partners, and the ledger."""
     shared = Clock(T0)
     monkeypatch.setattr(seamkit.ledger, "CLOCK", shared)
     yield shared
@@ -147,23 +157,91 @@ async def _task(fed: Restarting, task_id: str) -> Any:
     return await fed.finance.executor.store.get(task_id, ServerCallContext())
 
 
-# Paid, and the partner's own machinery failed after it -----------------------------------
+# Where a book is kept ----------------------------------------------------------------------
 
-# The gateway's book ----------------------------------------------------------------------
-
-async def test_a_gateway_that_restarts_does_not_pay_the_claim_again() -> None:
-    """The gateway builds each node with a book of its own, in memory, and has no place to
-    name a file. Two days later its process starts again, and the claim is run again."""
+@pytest.mark.parametrize("dies", [False, True])  # the graph is built again, or Claims dies
+async def test_a_claims_built_by_the_gateway_pays_once(tmp_path: Path,
+                                                       dies: bool) -> None:
+    """Two days later the claim is run again. The gateway's nodes share its book, and the
+    owner keeps that in a file."""
     with august(Clock(AUGUST)) as clock:
         a = await assemble(clock)
+        store = FileStore(tmp_path / "claims.db")
 
         def started() -> Any:
             nodes = {seam: a.claims.outbound(seam) for seam in a.claims.config.seams}
+            assert all(n.orders is a.claims.runtime.orders for n in nodes.values())
             return build_graph(with_review(cast(Mapping[str, Node], nodes),
                                            reviewer(keyword_reader)), InMemorySaver())
 
+        a.claims.runtime.orders = OrderBook.kept(store.rows)
         assert (await started().ainvoke(SMALL, assembled_thread("one")))["payment_ref"]
         clock.advance(2 * DAY)
+        if dies:
+            store.close()
+            store = FileStore(tmp_path / "claims.db")
+            a.claims.runtime.orders = OrderBook.kept(store.rows)
         with contextlib.suppress(SeamError):
             await started().ainvoke(SMALL, assembled_thread("two"))
         assert len(a.finance_partner.paid) == 1
+        store.close()
+
+
+async def test_a_saga_keeps_its_book_across_a_restart(clock: Clock,
+                                                      tmp_path: Path) -> None:
+    """A payment that stands is taken over; one that was undone is refused by name."""
+    saga, store = Saga(clock), FileStore(tmp_path / "claims.db")
+
+    async def started() -> Any:
+        graph, saga.nodes, saga.undoer = await build_saga(
+            saga.partners, None, saga.saver, saga.issuer,
+            orders=OrderBook.kept(store.rows))
+        record = saga.nodes["repair_estimate"].partner.record("estimate_repair")
+        record.clean.update(f"earlier-{n}" for n in range(20))
+        return graph
+
+    await saga.paid(await started(), "one")
+    clock.advance(2 * DAY)  # Finance's promise about the key is over
+    store.close()
+    store = FileStore(tmp_path / "claims.db")
+    graph = await started()
+    assert (await graph.ainvoke(BEFORE_MERGE, thread("two")))["payment_ref"]
+    assert len(saga.finance.paid) == 1
+    store.close()
+
+
+# What a restart may not forget -------------------------------------------------------------
+
+async def test_an_undone_payment_is_still_undone_after_a_restart(
+        clock: Clock, tmp_path: Path) -> None:
+    fed = Restarting(clock).at(tmp_path / "c.db")
+    graph, queue = await fed.start()
+    assert (await queue.run(SMALL, thread("one")))["payment_ref"]
+    out = await reopen(graph, thread("one"), prior_claims=3, days_to_report=45,
+                       amount=14_500.0)  # the facts were wrong: it scores 82
+    assert out["undone"][PAY] == "compensated" and standing(fed.finance) == []
+    key = out["ledger"][PAY]["idempotency_key"]
+    graph, queue = await fed.start()
+    with pytest.raises(JobUndone, match="was then undone"):
+        fed.nodes[PAY].still_done(key)
+    with pytest.raises(JobUndone):
+        await queue.run(SMALL, thread("two"))
+    assert len(fed.finance.paid) == 1
+
+
+def test_one_chain_on_the_list_is_dead_after_a_restart_too(clock: Clock,
+                                                           tmp_path: Path) -> None:
+    """A list can name a single chain. The file keeps a root without its signature, so
+    the chain is looked up by the id it was recorded under, not by one made anew."""
+    issuer, store = MeridianIssuer(now=clock), FileStore(tmp_path / "c.db")
+    with issuer.recording(store.rows("issued", root_of, root_row)):
+        old = chain_id(issuer.exchange(ADJUSTER_SESSION))
+    store.close()
+    store = FileStore(tmp_path / "c.db")
+    again = MeridianIssuer(now=clock)
+    with again.recording(store.rows("issued", root_of, root_row)):
+        assert again.revoked_id(old) == ""
+        again._list = sign_list(RevocationList(
+            ISSUER, 9, clock(), clock() + 60, {}, frozenset({old})), again.key)
+        assert again.revoked_id(old) == "chain revoked (list 9)"
+    store.close()
