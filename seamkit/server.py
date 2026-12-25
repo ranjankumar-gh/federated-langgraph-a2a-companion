@@ -78,7 +78,7 @@ from starlette.routing import BaseRoute, Route
 
 from seamkit.contract import terms_of
 from seamkit.costs import Meter, ceiling_of
-from seamkit.delegation import Verified
+from seamkit.delegation import Verified, data_of
 from seamkit.errors import SeamError
 from seamkit.ledger import state_name
 from seamkit.receipt import NONCE, RECEIPT_URI, ReceiptHalf, answered, digest
@@ -199,9 +199,7 @@ class Countersigner:
         nonce = str(message.metadata[NONCE]) if NONCE in message.metadata else ""
         if not nonce:  # a caller that asks for no receipt gets none
             return None
-        data: dict[str, Any] = {}
-        for part in get_data_parts(message.parts):
-            data.update(part)
+        data = data_of(message)
         return Arrived(skill_of(message), nonce, digest(data, nonce),
                        tuple(sorted(data)))
 
@@ -245,6 +243,7 @@ class KeyedHandler(DefaultRequestHandler):
     async def on_message_send(self, params: SendMessageRequest,
                               context: ServerCallContext) -> Message | Task:
         message = params.message
+        data_of(message)  # one data part, or refused before anything reads it (v1.1)
         signer = self.countersigner
         arrived = signer.received(message) if signer else None  # before the executor
         if (ceiling := ceiling_of(message)) is not None:  # Chapter 18: for the run
@@ -440,7 +439,7 @@ class GraphExecutor(AgentExecutor):
                                                    **self.configure(call)}}
         if "ceiling" in call.state:  # Chapter 18: the most the caller will pay
             config["configurable"]["ceiling"] = call.state["ceiling"]
-        data = get_data_parts(context.message.parts)[0]
+        data = data_of(context.message)
         if context.task_id in self.held:  # a renewal: resume with the held answer
             data = self.held.pop(context.task_id)
         paused = (await self.graph.aget_state(config)).interrupts

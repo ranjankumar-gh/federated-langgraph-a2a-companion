@@ -35,12 +35,17 @@ from itertools import pairwise
 from typing import Any
 
 import httpx
+from a2a.helpers import get_data_parts
+from a2a.server.routes.jsonrpc_dispatcher import JsonRpcDispatcher
 from a2a.types import AgentCard
+from a2a.types import Message as A2AMessage
+from a2a.utils.errors import InvalidParamsError
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
     Ed25519PublicKey,
 )
+from google.protobuf.json_format import ParseDict, ParseError
 from langchain_core.runnables import ensure_config
 from langchain_core.runnables.config import var_child_runnable_config
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -373,6 +378,35 @@ async def _answer(send: Send, status: int, payload: dict[str, Any]) -> None:
     await send({"type": "http.response.body", "body": body})
 
 
+# What a request says ------------------------------------------------------------------
+
+def data_of(message: A2AMessage) -> dict[str, Any]:
+    """The data a message carries: the one reader for the guard and for the work (v1.1).
+
+    A2A lets a message have any number of parts. Two readers that each pick one can pick
+    different ones, and then what was checked is not what runs. So a message has exactly
+    one part here, a data part holding an object, and anything else is refused.
+    """
+    data = get_data_parts(message.parts)
+    if len(message.parts) != 1 or not data or not isinstance(data[0], dict):
+        raise InvalidParamsError(message="a message carries exactly one data part")
+    return data[0]
+
+
+def request_of(me: str, rpc: Mapping[str, Any]) -> Any:
+    """A JSON-RPC body as the server behind the guard will read it (v1.1): the SDK's own
+    message for the method, parsed the way its dispatcher does. A reading of the raw
+    JSON would miss every other spelling the protocol allows, `task_id` for `taskId`."""
+    method = str(rpc.get("method", ""))
+    model = JsonRpcDispatcher.METHOD_TO_MODEL.get(method)
+    if model is None:
+        raise DelegationRefused(me, f"no method {method or 'named'}")
+    try:
+        return ParseDict(rpc.get("params", {}), model(), ignore_unknown_fields=True)
+    except (ParseError, AttributeError, TypeError) as exc:
+        raise DelegationRefused(me, f"the {method} request does not parse") from exc
+
+
 @dataclass
 class Guard:
     """Inbound: verify every JSON-RPC call's chain before the A2A handler sees it."""
@@ -411,18 +445,21 @@ class Guard:
         headers = dict(scope["headers"])
         chain = decode(headers.get(HEADER.encode(), b"").decode())
         verified = verify(chain, peer_of(scope), self.me, self.trusts, self.now())
-        params = rpc.get("params", {})
-        peer = peer_of(scope)
+        request, peer = request_of(self.me, rpc), peer_of(scope)
+        named = str(getattr(request, "id", ""))
         if self.revoked and (why := self.revoked(verified.chain, self.now())):
             if self._cancels_own_task(scope, rpc, verified):  # the one exception
-                return verified, self._owned(str(params.get("id", "")), verified, peer)
+                return verified, self._owned(named, verified, peer)
             raise DelegationRevoked(self.me, why)
         if rpc.get("method") != "SendMessage":  # a read, a cancel: bound to the task
-            return verified, self._owned(str(params.get("id", "")), verified, peer)
-        message = params.get("message", {})
-        data = (message.get("parts") or [{}])[0].get("data", {})
-        skill = str(message.get("metadata", {}).get("skill", ""))
-        task_id = str(message.get("taskId", ""))
+            return verified, self._owned(named, verified, peer)
+        message = request.message
+        try:
+            data = data_of(message)
+        except InvalidParamsError as exc:
+            raise DelegationRefused(self.me, exc.message) from exc
+        skill = str(message.metadata["skill"]) if "skill" in message.metadata else ""
+        task_id = message.task_id
         claim = self._owned(task_id, verified, peer) if task_id else str(
             data.get("claim_id", ""))
         if problems := outside(verified.scope, skill, data, claim):

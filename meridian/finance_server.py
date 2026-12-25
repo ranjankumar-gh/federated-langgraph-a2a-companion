@@ -33,7 +33,7 @@ from typing import Any, TypedDict, cast
 
 import httpx
 
-from a2a.helpers import get_data_parts, new_data_part, new_task_from_user_message
+from a2a.helpers import new_data_part, new_task_from_user_message
 from a2a.server.agent_execution import RequestContext
 from a2a.server.events import EventQueue
 from a2a.server.tasks import InMemoryTaskStore, TaskUpdater
@@ -55,7 +55,7 @@ from meridian.identity import (
 from seamkit.approval import decode_approval, refuse_approval
 from seamkit.cards import card_digest
 from seamkit.contract import Field, SeamTerms, SkillTerms, publish
-from seamkit.delegation import Guard, Verified, chain_id
+from seamkit.delegation import Guard, Verified, chain_id, data_of
 from seamkit.errors import SeamError
 from seamkit.ledger import question_digest
 from seamkit.revocation import RevocationSource, checker, still_holds
@@ -167,7 +167,7 @@ class PaymentsExecutor(GraphExecutor):
         assert context.task_id and context.context_id
         await queue.enqueue_event(new_task_from_user_message(message))
         updater = TaskUpdater(queue, context.task_id, context.context_id)
-        answer = self.voids(get_data_parts(message.parts)[0])
+        answer = self.voids(data_of(message))
         if isinstance(answer, str):  # refused: the reason is the answer
             await updater.reject(updater.new_agent_message(
                 [new_data_part({"why": answer})]))
