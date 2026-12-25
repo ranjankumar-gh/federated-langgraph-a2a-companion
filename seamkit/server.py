@@ -28,6 +28,7 @@ import asyncio
 import hashlib
 import json
 import time
+import uuid
 import weakref
 
 from collections.abc import Callable, Mapping, MutableMapping, Sequence
@@ -39,7 +40,11 @@ import httpx
 from a2a.server.context import ServerCallContext
 
 from a2a.helpers import get_data_parts, new_data_part, new_task_from_user_message
-from a2a.server.agent_execution import AgentExecutor, RequestContext
+from a2a.server.agent_execution import (
+    AgentExecutor,
+    RequestContext,
+    SimpleRequestContextBuilder,
+)
 from a2a.server.events import Event, EventQueue
 from a2a.server.request_handlers import DefaultRequestHandler
 from a2a.server.routes import create_agent_card_routes, create_jsonrpc_routes
@@ -139,11 +144,11 @@ def push_sender(http: httpx.AsyncClient) -> tuple[
 
 @dataclass
 class Kept:
-    """A key the partner has seen: what was asked, when, and the task it opened."""
+    """A key the partner has seen: what was asked, when, and the task it opens."""
 
     digest: str  # the request's skill and data, hashed: a repeat must match it
     at: float
-    task: "asyncio.Future[str]"  # resolved with the task id once the first send has one
+    task: str  # chosen before the work starts, so no error can lose it
 
 
 Keys = MutableMapping[tuple[str, str], Kept]
@@ -230,8 +235,24 @@ class Countersigner:
         self.arrived.clear()
 
 
+class NamedTasks(SimpleRequestContextBuilder):
+    """Opens a task under the id the handler chose for it, if it chose one."""
+
+    async def build(self, context: ServerCallContext,
+                    params: SendMessageRequest | None = None, task_id: str | None = None,
+                    context_id: str | None = None,
+                    task: Task | None = None) -> RequestContext:
+        return await super().build(context, params,
+                                   task_id or context.state.pop("opens", None),
+                                   context_id, task)
+
+
 class KeyedHandler(DefaultRequestHandler):
     """The partner's half of a key: a repeat inside the window gets the first task.
+
+    The task's id is chosen, and kept under the key, before any work starts. Whatever
+    the first send comes to, an error included, the key goes on naming that task, and a
+    repeat gets it as it stands.
 
     Since Chapter 17 it also runs the partner's half of the trace and the receipt:
     every send starts a span of the partner's own, linked to the caller's context,
@@ -244,8 +265,11 @@ class KeyedHandler(DefaultRequestHandler):
 
     def __init__(self, *args: Any, windows: Mapping[str, int], keys: Keys,
                  now: Callable[[], float], **kwargs: Any) -> None:
+        kwargs["request_context_builder"] = NamedTasks()
         super().__init__(*args, **kwargs)
         self.windows, self.keys, self.now = windows, keys, now
+        # First sends still being answered here: a repeat waits for one to finish
+        self.opening: dict[tuple[str, str], asyncio.Event] = {}
 
     async def on_message_send(self, params: SendMessageRequest,
                               context: ServerCallContext) -> Message | Task:
@@ -307,20 +331,23 @@ class KeyedHandler(DefaultRequestHandler):
         if kept and self.now() - kept.at < window:  # a repeat inside the window
             if kept.digest != asked:  # the same key for another request
                 raise InvalidParamsError(message="key reused for a different request")
-            task = await self.task_store.get(await kept.task, context)  # may wait
+            if index in self.opening:  # the first is still being answered
+                await self.opening[index].wait()
+            task = await self.task_store.get(kept.task, context)
             if not isinstance(task, Task):
                 raise InvalidParamsError(message="key names a task no longer held")
             return apply_history_length(task, params.configuration)
-        kept = self.keys[index] = Kept(asked, self.now(),
-                                       asyncio.get_running_loop().create_future())
+        opens = context.state["opens"] = str(uuid.uuid4())
+        self.keys[index] = Kept(asked, self.now(), opens)  # kept before any work
+        self.opening[index] = asyncio.Event()
         try:
-            result = await self._send(params, context)
+            return await self._send(params, context)
         except BaseException:
-            del self.keys[index]  # no task was recorded: the next send is a first
-            kept.task.cancel()
-            raise
-        kept.task.set_result(result.id if isinstance(result, Task) else "")
-        return result
+            if "opens" in context.state:  # refused before a task was opened
+                del self.keys[index]
+            raise  # after that the key still names the task, whatever became of it
+        finally:
+            self.opening.pop(index).set()
 
     async def _send(self, params: SendMessageRequest,
                     context: ServerCallContext) -> Message | Task:

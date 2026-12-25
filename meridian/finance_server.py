@@ -31,7 +31,7 @@ behind it, so the executor answers it directly.
 """
 
 import copy
-
+import logging
 import time
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field, replace
@@ -78,6 +78,8 @@ from seamkit.server import (
     push_sender,
     skill_of,
 )
+
+logger = logging.getLogger("meridian.finance")
 
 FINANCE_URL = "http://finance.meridian.test/"
 
@@ -172,9 +174,11 @@ class PaymentsExecutor(GraphExecutor):
 
     def __init__(self, *args: Any,
                  voids: Callable[[Mapping[str, Any]], dict[str, Any] | str],
+                 made: Callable[[str], dict[str, Any] | None],
                  **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.voids = voids
+        self.made = made  # task -> the answer its payment gives, or None: none was made
 
     async def execute(self, context: RequestContext, queue: EventQueue) -> None:
         message = context.message
@@ -191,6 +195,23 @@ class PaymentsExecutor(GraphExecutor):
             return
         await updater.add_artifact([new_data_part(answer)], name="void_payment")
         await updater.complete()
+
+    async def _settle(self, updater: TaskUpdater, out: dict[str, Any] | SeamError,
+                      config: RunnableConfig) -> None:
+        """An error after the payment left does not make it a payment that failed: the
+        task says what the payments log says."""
+        try:
+            await super()._settle(updater, out, config)
+        except Exception:
+            answer = self.made(updater.task_id)
+            if answer is None:  # nothing left the bank: the error is the outcome
+                raise
+            logger.exception("task %s failed after its payment", updater.task_id)
+            await updater.add_artifact([new_data_part(answer)], name=self.name)
+            await updater.complete()
+
+    def done(self, task_id: str) -> bool:
+        return super().done(task_id) or self.made(task_id) is not None
 
 
 def finance_card(release: str) -> AgentCard:
@@ -250,7 +271,8 @@ class FinancePartner:
             self.graph, "payments",
             to_input=self._received,
             to_artifact=self._paid,
-            own="finance" if self.addressed else "", now=self.now, voids=self._void)
+            own="finance" if self.addressed else "", now=self.now, voids=self._void,
+            made=self._made)
         # One push config store across releases, like the task store; the inbox rings
         # through the same sender, because a write from outside a request pushes nothing
         self.pushing = push_sender(self.push) if self.push else None
@@ -300,7 +322,14 @@ class FinancePartner:
         tasks = cast(dict[str, Any], store._impl.tasks)  # the SDK keeps no handle
         return tasks
 
+    def _made(self, task_id: str) -> dict[str, Any] | None:
+        """What the payments log says one task paid: the bank's word, not the task's."""
+        return next(({"payment_ref": p["payment_ref"]} for p in self.paid
+                     if p["task_id"] == task_id), None)
+
     def _paid(self, out: dict[str, Any]) -> dict[str, Any]:
+        if made := self._made(out.get("task_id", "")):  # one task pays once
+            return made
         self.paid.append({"claim_id": out["claim"]["claim_id"],
                           "payment_ref": out["payment_ref"],
                           "approvers": out.get("approvers", []),

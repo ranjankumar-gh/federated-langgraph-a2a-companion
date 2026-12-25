@@ -22,6 +22,7 @@ from seamkit.runs import saved_first
 
 class ClaimState(TypedDict, total=False):
     claim_id: str
+    job: str  # which order of this claim's work: a person who wants another raises it
     amount: float
     days_to_report: int
     prior_claims: int

@@ -371,7 +371,7 @@ def started(fed: Federation) -> int:
     return len([r for r in fed.partners.finance.executor.received if not r["resumed"]])
 
 
-async def test_a_fork_from_before_the_payment_pays_again() -> None:
+async def test_a_fork_from_before_the_payment_gets_the_first_payment() -> None:
     fed = Federation()
     graph, before = await paid_thread(fed, "f1")
     past: RunnableConfig = {"configurable": {**thread("f1")["configurable"],
@@ -379,7 +379,8 @@ async def test_a_fork_from_before_the_payment_pays_again() -> None:
                                              "checkpoint_id": before}}
     out = await graph.ainvoke(None, past)  # an audit replay from before the payment
     assert out["payment_ref"] == "PAY-CLM-1001-3000"
-    assert started(fed) == 2  # Finance was sent pay_claim twice, and paid twice
+    assert started(fed) == 1  # the job's key found the payment already made
+    assert len(fed.partners.finance.paid) == 1
 
 
 async def test_the_fork_guard_carries_the_ledger_and_reads_the_task() -> None:

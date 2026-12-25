@@ -172,8 +172,13 @@ def unanswered(entry: LedgerEntry) -> LedgerEntry:
 
 
 def follow_on(entry: LedgerEntry) -> LedgerEntry:
-    """A new task in the same context, once this entry's task is final."""
-    return {**entry, "idempotency_key": uuid.uuid4().hex, "task_id": "",
+    """A new task in the same context, once this entry's task is final.
+
+    A new job, so a new key. It is made from the old one, so two runs that both decide
+    to order again order the same thing.
+    """
+    key = onward_key(entry["idempotency_key"], f"after {entry['task_id']}")
+    return {**entry, "idempotency_key": key, "task_id": "",
             "state": "intended", "seen_at": now(), "wrote": [],
             "waiting_on": "", "asked": "",
             "earlier": [*entry["earlier"], entry["task_id"]],
