@@ -36,7 +36,7 @@ from seamkit.revocation import RevocationFile
 from seamkit.store import FileStore
 from tests.test_v11_money_restart import Deployed
 from tests.v11_access import claims_chain, data, insurer_b_chain, message, refusal, rpc
-from tests.v11_review import rows_of, texts_of
+from tests.v11_review import FA_12, Wired, rows_of, texts_of
 
 pytestmark = pytest.mark.anyio
 
@@ -239,3 +239,49 @@ async def test_another_insurer_reaches_nothing_of_a_task(clock: Clock,
             assert task["id"] not in back.text, back.text
     after = await rpc(northgate.app, "claims", ours, "GetTask", {"id": task["id"]})
     assert after.json()["result"]["status"]["state"] == task["status"]["state"]
+
+
+# D14: what outlives a restart, and an agreement that ends -------------------------------
+
+async def test_a_conversation_keeps_its_owner_across_a_restart(clock: Clock,
+                                                               tmp_path: Path) -> None:
+    """Finance's file says whose it is: its own sender goes on in it, for its own claim,
+    and an order for another claim does not join it."""
+    wired = Wired(clock, store=FileStore(tmp_path / "f.db"))
+    first = await wired.order(2_000.0)
+    assert wired.finance.store
+    wired.finance.store.close()
+    wired.finance = FinancePartner(
+        release="2026.14", now=clock, store=FileStore(tmp_path / "f.db"),
+        revocations=revocation_sources(wired.issuer))
+    joins = {"contextId": first["contextId"]}
+    other = await wired.call("SendMessage", message("pay_claim", data(
+        claim_id="CLM-1002", amount=100.0, repair_estimate=100.0), **joins),
+        claims_chain("finance", "payments", "CLM-1002", wired.issuer))
+    assert other.status_code == 403 and "conversation" in refusal(other)
+    second = await wired.order(1_000.0, **joins)
+    assert second["contextId"] == first["contextId"] and len(wired.finance.paid) == 2
+
+
+async def test_an_address_is_not_rung_once_its_agreement_has_ended(clock: Clock) -> None:
+    """It was agreed when the caller left it. The next push looks again."""
+    rung: list[str] = []
+
+    def answers(request: httpx.Request) -> httpx.Response:
+        rung.append(str(request.url))
+        return httpx.Response(202)
+
+    wired = Wired(clock, push=httpx.AsyncClient(transport=httpx.MockTransport(answers)))
+    order = message("pay_claim", data(claim_id="CLM-1001", amount=3_000.0,
+                                      repair_estimate=3_000.0))
+    got = await wired.call("SendMessage", {**order, "configuration": {
+        "taskPushNotificationConfig": {"url": "http://claims.example.test/push/t/s"}}})
+    task = got.json()["result"]["task"]
+    await wired.yes(task)
+    await asyncio.sleep(0.05)
+    before = len(rung)
+    assert before and wired.finance.pushing
+    wired.finance.pushing[0].agreed = {}  # type: ignore[attr-defined]
+    assert await wired.finance.approve(task["id"], FA_12) == "ok"
+    await asyncio.sleep(0.05)
+    assert len(wired.finance.paid) == 1 and len(rung) == before

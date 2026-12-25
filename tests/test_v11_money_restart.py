@@ -32,6 +32,7 @@ from seamkit.ledger import LedgerEntry
 from seamkit.resume import wake
 from seamkit.store import FileSaver, FileStore, FileTaskStore
 from tests.test_ch12_retries import PAY, Crash, Named, Wire, handler_of, payment
+from tests.v11_review import texts_of
 from tests.wire import thread
 
 pytestmark = pytest.mark.anyio
@@ -115,7 +116,7 @@ async def test_finances_keys_outlive_a_restart(clock: Clock, tmp_path: Path) -> 
     repeat = await handler_of(again).on_message_send(
         payment("k"), ServerCallContext(user=Named("claims")))
     assert isinstance(repeat, Task) and repeat.id == first.id
-    assert again.executor.received == [] and len(again.paid) <= 1
+    assert again.executor.received == [] and len(again.paid) == 1
 
 
 @pytest.mark.parametrize("release", ["2026.11", "2026.14"])
@@ -233,9 +234,11 @@ async def test_a_file_serves_one_process_and_holds_no_session(
         FileStore(tmp_path / "claims.db")
     for store in fed.stores.values():
         store.close()
+    session = str(thread("s")["configurable"]["session"])
     for name in ("claims.db", "finance.db"):
-        raw = (tmp_path / name).read_bytes()
-        assert str(thread("s")["configurable"]["session"]).encode() not in raw
+        texts = [text for _, text in texts_of(tmp_path / name)]
+        assert any("CLM-1001" in text for text in texts)  # decoded: a checkpoint is bytes
+        assert not [text for text in texts if session in text]
 
 
 async def test_the_servers_as_deployed_keep_their_state_in_a_file(

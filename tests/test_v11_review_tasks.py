@@ -12,12 +12,15 @@ from typing import Any
 import httpx
 import pytest
 from a2a.server.context import ServerCallContext
-from a2a.types import Task, TaskState
+from a2a.types import CancelTaskRequest, Task, TaskState
 
 import seamkit.ledger
 from seamkit.drill import Clock
 from seamkit.errors import QuestionClosed, SeamError
-from tests.v11_access import data, message, refusal
+from seamkit.ledger import state_name
+from seamkit.server import a2a_app
+from tests.test_v11_access_result import Screening
+from tests.v11_access import data, message, refusal, result
 from tests.v11_review import FA_12, Desk, Wired, nobody, state_of
 
 pytestmark = pytest.mark.anyio
@@ -35,9 +38,9 @@ def paid(at: Desk | Wired) -> list[str]:
     return [p["payment_ref"] for p in at.finance.paid]
 
 
-def slow_store(at: Desk, seconds: float = 0.01) -> None:
-    """Finance's task store takes its time over every write, as one on a disk does."""
-    store = at.finance.executor.store
+def slow_store(at: Desk | Screening, seconds: float = 0.01) -> None:
+    """The partner's task store takes its time over every write, as one on a disk does."""
+    store = (at.finance if isinstance(at, Desk) else at.risk).executor.store
     save = store.save
 
     async def slow(task: Task, context: ServerCallContext) -> None:
@@ -239,3 +242,45 @@ async def test_a_message_does_not_change_whom_a_task_waits_on(clock: Clock) -> N
     assert before is not None and back.status == before.status
     assert "finance/payments_approver" in str(back.status.message)
     assert await desk.finance.approve(one.id, FA_12) == "ok"
+
+
+# D14: at a partner with no payments log, whose store is slow -----------------------------
+
+async def test_a_cancel_after_the_result_left_the_graph_is_refused() -> None:
+    """The screening is done, and the store has not heard so yet. The caller of the
+    cancel is told that it came too late, and the result stands."""
+    at = Screening()
+    await at.start()
+    slow_store(at, 0.05)
+    at.found.set()
+    for _ in range(400):
+        if at.risk.executor.done(at.task):
+            break
+        await asyncio.sleep(0.001)
+    assert await at.risk.executor._closed(at.task) is False  # the store is behind
+    late = await at.call("CancelTask", {"id": at.task})
+    assert "cannot be canceled" in refusal(late)
+    assert (await at.stored("TASK_STATE_COMPLETED")).artifacts
+
+
+async def test_a_renewal_behind_a_cancel_neither_delivers_nor_runs_again() -> None:
+    """The result waits for a fresh chain. The cancel goes to another of Risk's handlers,
+    and the renewal to the one that still has the task open."""
+    at = Screening()
+    await at.start()
+    at.clock.advance(16 * 60)
+    at.found.set()
+    context = (await at.stored("TASK_STATE_AUTH_REQUIRED")).context_id
+    executor = at.risk.executor
+    other = a2a_app(at.risk.card, executor).state.handler
+    slow_store(at, 0.02)
+    ended = asyncio.create_task(other.on_cancel_task(
+        CancelTaskRequest(id=at.task), nobody()))
+    await asyncio.sleep(0.005)
+    assert at.task in executor.undelivered  # the cancel is at work, and not done
+    renewed = await at.call("SendMessage", message(
+        "screen_fraud", data(), taskId=at.task, contextId=context), at.fresh())
+    assert "has ended" in refusal(renewed)
+    assert state_name((await ended).status.state) == "canceled"
+    task = await at.stored("TASK_STATE_CANCELED")
+    assert not task.artifacts and at.runs() == 1
