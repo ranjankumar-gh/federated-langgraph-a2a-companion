@@ -19,6 +19,12 @@ url = "http://northgate.example.test/"
 shape = "tool"  # a model, not the graph, decides whether Risk asks
 grant = { skills = ["estimate_history"], hops = 0 }
 
-[seams.estimate_history.waive]
-ledger = "a tool call has no thread to link; the task is in Risk's crossing records"
-budget = "Northgate prices a history read at 0.5; Risk budgets nothing per call"
+[seams.estimate_history.waive.ledger]
+reason = "a tool call has no thread to link; the task is in Risk's crossing records"
+accepted_by = "risk:lead-014"  # who bears the loss if it's wrong
+until = 2028-08-01  # from this day the gateway doesn't start without a new one
+
+[seams.estimate_history.waive.budget]
+reason = "Northgate prices a history read at 0.5; Risk budgets nothing per call"
+accepted_by = "risk:lead-014"
+until = 2028-08-01

@@ -21,6 +21,7 @@ from pydantic import BaseModel, create_model
 from seamkit.breaker import MODES, BreakerPolicy
 from seamkit.canary import DRIFT_ACTIONS, Band, CanaryPolicy
 from seamkit.costs import CostBudget, budget_of
+from seamkit.ingress import DETAIL_MAX_CHARS, clean, quote
 from seamkit.retry import NO_RETRY, RetryPolicy
 from seamkit.slo import SeamSLO, slo_of
 
@@ -156,6 +157,9 @@ class Expectations:
     # Chapter 8: artifact key -> how a read is closed (pattern, choices, items) or
     # capped (max_chars); seamkit.ingress turns these into the seam's ingress rules.
     ingress: Mapping[str, Mapping[str, Any]] = dc_field(default_factory=dict)
+    # field of our people's reply -> how it is closed (v1.1): a reply is a send too, and
+    # a field with no entry here doesn't cross
+    replies: Mapping[str, Mapping[str, Any]] = dc_field(default_factory=dict)
     # Chapter 17: "countersigned" needs the partner's half on every receipt, and "ours"
     # keeps one-sided receipts; the seam's SLO, None for a seam nobody measures
     receipts: str = "ours"
@@ -389,8 +393,11 @@ def _kept(have: EvidenceTerms | None, want: EvidenceTerms | None) -> list[str]:
 
 
 def violations(answer: Mapping[str, Any], shapes: Mapping[str, Field]) -> list[str]:
-    """What in a completed task's artifact is not the shape the seam depends on."""
-    return [f"{key} is {answer[key]!r}, not {want}"
+    """What in a completed task's artifact is not the shape the seam depends on.
+
+    The value goes into an error a person, a log or a model reads: cleaned and capped.
+    """
+    return [f"{key} is {quote(repr(clean(answer[key])[0]), DETAIL_MAX_CHARS)}, not {want}"
             for key, want in shapes.items()
             if key in answer and not _conforms(answer[key], want)]
 
@@ -511,6 +518,7 @@ def load_expectations(path: Path) -> Expectations:
                             if "revocation_seconds" in raw else None),
         ingress={key: {k: v for k, v in spec.items() if k in INGRESS_KEYS}
                  for key, spec in reads.items()},
+        replies=raw.get("replies", {}),
         roles=tuple(raw.get("roles", [])),
         wait_seconds=int(raw["wait_seconds"]) if "wait_seconds" in raw else None,
         delivery=str(raw.get("delivery", "stream")),
@@ -586,7 +594,7 @@ INGRESS_KEYS = frozenset({"max_chars", "pattern", "choices", "items"})
 def seam_spec(expects: Expectations) -> "SeamSpec":
     """Chapter 3's SeamSpec, derived from the expectations instead of typed by hand."""
     # Imported here, not at the top: seamkit.remote imports Field from this module.
-    from seamkit.ingress import rules_of
+    from seamkit.ingress import replies_of, rules_of
     from seamkit.remote import SeamSpec
 
     return SeamSpec(expects.seam, expects.owner, expects.skill, expects.sends,
@@ -594,7 +602,8 @@ def seam_spec(expects: Expectations) -> "SeamSpec":
                     timeout=expects.slo_seconds, shapes=dict(expects.reads),
                     rules=rules_of(expects), roles=expects.roles,
                     wait_seconds=expects.wait_seconds, retry=expects.retry,
-                    lookup=expects.lookup, commits=expects.commits)
+                    lookup=expects.lookup, commits=expects.commits,
+                    replies=replies_of(expects))
 
 
 def args_model(skill_id: str, skill: SkillTerms) -> type[BaseModel]:

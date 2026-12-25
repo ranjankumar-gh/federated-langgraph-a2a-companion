@@ -17,6 +17,7 @@ from langgraph.graph import END, START, StateGraph
 
 from meridian.agents import estimate_repair, pay, screen_fraud
 from meridian.inprocess import CLAIM_FIELDS, ClaimGraph, ClaimState, Node, build_graph
+from meridian.inprocess import decided
 
 CLAIMS_CREDENTIAL = "claims-team-service-token"
 
@@ -137,4 +138,4 @@ def build_federated_graph(partners: Partners | None = None) -> ClaimGraph:
         "fraud_screening": remote_node("fraud_screening", p.risk),
         "repair_estimate": remote_node("repair_estimate", p.northgate),
         "payments": remote_node("payments", p.finance),
-    })
+    }, intake=decided)  # Chapter 1's build kept no tags, so it sends none

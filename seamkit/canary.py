@@ -148,7 +148,8 @@ class CanarySuite:
         self.accepted.append(self.baseline)
         # The first baseline describes the behaviour the skill's record was earned
         # under, so the record is kept; every later version starts a new one.
-        self.node.partner.rekey(self.skill, self.baseline.version, keep=True)
+        if not self.node.partner.unaccepted(self.skill):  # that takes `accept` (v1.1)
+            self.node.partner.rekey(self.skill, self.baseline.version, keep=True)
 
     @property
     def skill(self) -> str:

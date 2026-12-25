@@ -13,7 +13,8 @@ against the shapes the seam depends on before the field map writes it.
 Since Chapter 5, `connect` runs the card trust policy first: a card the policy does not
 trust has no terms worth checking. The send step refuses an untrusted card, an
 unapproved skill, or a suspended one, and every completed answer is observed in the
-skill's track record under the card's digest (the trust gradient).
+skill's track record under the card's digest (the trust gradient). Since v1.1 a recorded
+task is asked about too, before its answer is read.
 
 Since Chapter 8, every completed answer passes the seam ingress filter after the shape
 check and the field map (seamkit.ingress): a closed value is admitted, free text is
@@ -93,6 +94,7 @@ from seamkit.ingress import (
     log_findings,
     quote,
     tag,
+    unfit_reply,
     withhold,
 )
 from seamkit.jobs import OrderBook, job_key
@@ -119,6 +121,7 @@ from seamkit.receipt import (
 from seamkit.retry import NO_RETRY, RetryPolicy, refuse_retry, retrying
 from seamkit.tracing import current_trace_id, inject, seam_span, trace_id, traceparent
 from seamkit.trust import (
+    UNACCEPTED,
     Gradient,
     PartnerTrust,
     TrackRecord,
@@ -172,6 +175,8 @@ class SeamSpec:
     retry: RetryPolicy = NO_RETRY
     lookup: bool = False
     commits: bool = False  # a task changes something at the partner: once per job
+    # field of a person's reply -> its rule (v1.1); a field with none doesn't cross
+    replies: Mapping[str, IngressRule] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -203,6 +208,10 @@ class PartnerConnection:
         digest = self.trust.digest if self.trust else ""
         key = (skill, digest, self.behaviour.get(skill, ""))
         return self.records.setdefault(key, TrackRecord())
+
+    def unaccepted(self, skill: str) -> bool:
+        """Canaries found `skill` answering differently, and nobody has accepted it."""
+        return self.behaviour.get(skill, "").startswith(UNACCEPTED)
 
     def rekey(self, skill: str, behaviour: str, keep: bool = False) -> None:
         """Record `skill` under a new behaviour version, from nothing unless `keep`."""
@@ -378,6 +387,11 @@ def log_crossing(record: CrossingRecord) -> None:
     crossing_logger.info("seam crossing", extra={"crossing": asdict(record)})
 
 
+def partner_said(exc: Exception) -> str:
+    """A partner's words in an error it answered with: cleaned and capped (v1.1)."""
+    return str(quote(str(exc), DETAIL_MAX_CHARS))
+
+
 def refused(exc: A2AClientError) -> str:
     """The partner guard's reason if this is its 403 refusal; "" for an outage."""
     cause = exc.__cause__
@@ -453,6 +467,10 @@ class RemoteAgentNode:
                 self.log(self._record("send", self.seam.sends)(error="BreakerOpen"))
                 raise BreakerOpen(name, why)  # nothing recorded, nothing sent
             return {"ledger": {name: self.intend(state)}}
+        if why := self.partner.refuses(self.seam.skill):  # a resumed run asks as well
+            self.log(self._record("get" if entry["task_id"] else "send", ())(
+                task_id=entry["task_id"], error=CardUntrusted.__name__))
+            raise CardUntrusted(name, why, entry["task_id"])
         sending = {k: state[k] for k in self.seam.sends}
         said: Mapping[str, Any] | None = sending  # what this entry sends, if anything
         if entry["state"] == "unknown":  # sent, answer lost: the same key, or a lookup
@@ -472,6 +490,8 @@ class RemoteAgentNode:
             task = await self._get(entry["task_id"], entry.get("traceparent", ""))
             if self._waits_for_us(task) and entry["state"] == "input-required":
                 reply = said = interrupt(question_of(task))  # asked once recorded
+                while why := self.unfit(reply):  # not sent: asked again, with the reason
+                    reply = said = interrupt({**question_of(task), "refused": why})
                 task = await self._send(reply, entry)  # same task, same context
             elif (self.breaker and entry["state"] != "failed"
                   and state_name(task.status.state) == "failed"):
@@ -485,6 +505,11 @@ class RemoteAgentNode:
         if moved(entry, seen):  # record what came back, map it next entry
             return {"ledger": {name: seen}}
         return self._outcome(task)  # unchanged and unfinished: raises, task recorded
+
+    def unfit(self, reply: Any) -> str:
+        """Why a person's reply may not cross, or "" (v1.1). This node has no crossing
+        policy to hold it to, as before Chapter 8; FilteredNode has."""
+        return ""
 
     def _accounted(self, entry: LedgerEntry, seen: LedgerEntry, task: Task,
                    said: Mapping[str, Any] | None) -> LedgerEntry:
@@ -666,7 +691,7 @@ class RemoteAgentNode:
             raise
         except (A2AClientError, A2AError) as exc:
             self.log(record(error=type(exc).__name__))
-            raise PartnerUnavailable(self.seam.name, str(exc)) from exc
+            raise PartnerUnavailable(self.seam.name, partner_said(exc)) from exc
         self.log(record(state=f"{len(found)} tasks"))
         return found
 
@@ -725,14 +750,15 @@ class RemoteAgentNode:
         missing = [key for key in self.seam.receives if key not in answer]
         wrong = ([f"artifact lacks {missing}"] if missing
                  else violations(answer, self.seam.shapes))  # the contract's shapes
-        self._observe(task.id, clean=not wrong)  # the trust gradient's evidence
-        if wrong:
+        if wrong:  # the trust gradient's evidence: a malformed answer counts at once,
+            self._observe(task.id, clean=False)  # a clean one after every check (v1.1)
             raise MalformedAnswer(self.seam.name, "; ".join(wrong), task.id)
         if over := self.partner and self.partner.over_ceiling(self.seam.skill, answer):
             raise CardUntrusted(self.seam.name, over, task.id)
         # The field map: only the keys this seam names reach state, under our names.
         mapped = {ours: answer[theirs] for theirs, ours in self.seam.receives.items()}
         if self.seam.rules is None:  # a seam with no ingress filter (before Chapter 8)
+            self._observe(task.id, clean=True)
             return mapped
         try:
             admitted = admit(mapped, self.seam.rules, self.seam.name, task.id,
@@ -740,12 +766,15 @@ class RemoteAgentNode:
         except MalformedAnswer:  # a refused field is a malformed answer: it counts
             self._observe(task.id, clean=False)
             raise
+        self._observe(task.id, clean=True)
         log_findings(self.seam.name, task.id, admitted.findings)
         return admitted.update  # the tags go beside it, never inside it
 
     def _observe(self, task_id: str, clean: bool) -> None:
         if self.partner is None:  # a node built only to map an answer
             return
+        if clean and self.partner.unaccepted(self.seam.skill):
+            return  # v1.1: a change earns nothing until a person accepts it
         record = self.partner.record(self.seam.skill)
         # One malformed answer suspends the skill under this card.
         (record.clean if clean else record.malformed).add(task_id)
@@ -848,10 +877,10 @@ class RemoteAgentNode:
             self.log(record(error=type(exc).__name__))
             if why := refused(exc):
                 raise PartnerRejected(self.seam.name, why) from exc
-            raise PartnerUnavailable(self.seam.name, str(exc)) from exc
+            raise PartnerUnavailable(self.seam.name, partner_said(exc)) from exc
         except A2AError as exc:
             self.log(record(error=type(exc).__name__))
-            raise PartnerRejected(self.seam.name, str(exc)) from exc
+            raise PartnerRejected(self.seam.name, partner_said(exc)) from exc
         if task is None:
             self.log(record(error="no task"))
             raise MalformedAnswer(self.seam.name, "the partner replied without a task")
@@ -929,10 +958,10 @@ class RemoteAgentNode:
             self.log(record(task_id=task_id, error=type(exc).__name__))
             if why := refused(exc):
                 raise PartnerRejected(self.seam.name, why, task_id) from exc
-            raise PartnerUnavailable(self.seam.name, str(exc), task_id) from exc
+            raise PartnerUnavailable(self.seam.name, partner_said(exc), task_id) from exc
         except A2AError as exc:
             self.log(record(task_id=task_id, error=type(exc).__name__))
-            raise PartnerFailed(self.seam.name, str(exc), task_id) from exc
+            raise PartnerFailed(self.seam.name, partner_said(exc), task_id) from exc
         self.log(record(context_id=task.context_id, task_id=task.id,
                         state=TaskState.Name(task.status.state)))
         return task
@@ -960,12 +989,19 @@ def sent_at(entry: LedgerEntry, timeout: float) -> float:
 class FilteredNode(RemoteAgentNode):
     """The node with the two halves of the ingress filter that need the run's state.
 
-    Before a send: egress, against the provenance of every field the seam sends. After
-    a completed answer: the provenance tag of every field the answer wrote, under
-    `provenance`, beside the update. RemoteAgentNode.__call__ is unchanged.
+    Before a send: egress, against the provenance of every field the seam sends, and
+    against the seam's own rules for what a person replies. After a completed answer:
+    the provenance tag of every field the answer wrote, under `provenance`, beside the
+    update. RemoteAgentNode.__call__ is unchanged.
     """
 
     policy: CrossingPolicy = NO_CROSSING  # whose classes may cross to which owner
+
+    def unfit(self, reply: Any) -> str:
+        if self.seam.rules is None:
+            return ""
+        return unfit_reply(reply, self.seam.replies, self.seam.owner, self.policy,
+                           self.seam.name)
 
     async def __call__(self, state: Mapping[str, Any]) -> dict[str, Any]:
         entry = state.get("ledger", {}).get(self.seam.name)

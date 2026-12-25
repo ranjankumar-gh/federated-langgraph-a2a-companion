@@ -23,3 +23,7 @@ witness = "daily"  # Risk signs the head of Claims' receipt log every day
 into = "fraud_score"
 type = "number"
 bounds = [0, 100]  # the referral threshold of 70 is written on this scale
+
+[replies.police_report]  # v1.1: what an adjuster may answer Risk with, closed
+type = "string"
+pattern = "PR-[0-9]{4}"

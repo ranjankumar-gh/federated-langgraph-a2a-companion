@@ -28,3 +28,7 @@ target = 0.95  # Risk promises 5 s at p95: 95 sends in 100 inside it
 seconds = 5.0
 window_days = 28  # a design value for Meridian, not a benchmark
 alert = 0.5  # half the window's budget spent pages both owners
+
+[replies.police_report]  # v1.1: what an adjuster may answer Risk with, closed
+type = "string"
+pattern = "PR-[0-9]{4}"

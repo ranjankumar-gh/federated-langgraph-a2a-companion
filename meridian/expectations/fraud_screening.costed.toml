@@ -39,3 +39,7 @@ alert = 0.8  # a line 80% spent signals both owners
 claim = 1_400.0  # about 50 screenings a day at the ceiling
 canary = 1_500.0  # three goldens hourly: 72 a day
 retry = 50.0  # Risk honours no key: every resend is a screening read again
+
+[replies.police_report]  # v1.1: what an adjuster may answer Risk with, closed
+type = "string"
+pattern = "PR-[0-9]{4}"

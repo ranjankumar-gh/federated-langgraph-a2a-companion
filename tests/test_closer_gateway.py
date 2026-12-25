@@ -5,6 +5,7 @@ partner, and Meridian run end to end with every owner behind its own gateway."""
 import shutil
 from collections.abc import Iterator
 from dataclasses import replace
+from datetime import date
 from pathlib import Path
 
 import pytest
@@ -18,7 +19,7 @@ from meridian.samples import clean_claim
 from seamkit.drill import Clock
 from seamkit.errors import DelegationRefused
 from seamkit.federation import Candidate, OwnerFacts, federation_test
-from seamkit.gateway import GatewayConfig, UnguardedSeam
+from seamkit.gateway import GatewayConfig, UnguardedSeam, Waiver
 from seamkit.inventory import PROPERTIES
 from tests.wire import thread
 
@@ -66,10 +67,11 @@ async def test_a_seam_missing_its_breaker_stops_the_gateway_at_start(
     with pytest.raises(UnguardedSeam, match="payments would start without breaker"):
         a.claims.check()
     held = a.claims.config.seams["payments"]
-    waived = replace(held, waivers={**held.waivers, "breaker": "a reason to review"})
+    waived = replace(held, waivers={**held.waivers, "breaker": Waiver(
+        "a reason to review", "manager:mgr-204", date(2028, 8, 1))})
     a.claims.config = replace(a.claims.config,
                               seams={**a.claims.config.seams, "payments": waived})
-    a.claims.check()  # a waiver with a reason a reviewer reads lets it start
+    a.claims.check()  # a waiver with a reason, a name and a date lets it start
 
 
 async def test_the_inventory_fills_every_column_in_one_call(clock: Clock) -> None:

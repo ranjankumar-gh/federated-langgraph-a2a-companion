@@ -14,8 +14,8 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
-from meridian.agents import estimate_repair, pay, screen_fraud
-from seamkit.ingress import Provenance, merge_provenance
+from meridian.agents import WITHOUT_HISTORY, estimate_repair, pay, screen_fraud
+from seamkit.ingress import Provenance, merge_provenance, own
 from seamkit.ledger import LedgerEntry, merge_ledger
 from seamkit.runs import saved_first
 
@@ -50,6 +50,9 @@ class ClaimState(TypedDict, total=False):
 
 CLAIM_FIELDS = frozenset(ClaimState.__annotations__)
 FRAUD_THRESHOLD = 70.0
+# What a claim arrives with: Claims' own, and tagged so before any other step runs (v1.1)
+ARRIVES = ("claim_id", "job", "amount", "days_to_report", "prior_claims",
+           "damaged_parts")
 
 
 class Node(Protocol):
@@ -62,9 +65,19 @@ ClaimGraph = CompiledStateGraph[ClaimState, None, ClaimState, ClaimState]
 
 
 def claims_intake(state: ClaimState) -> ClaimState:
+    if not state.get("provenance"):  # only as it arrives: a later step tags its own
+        tags = {name: own() for name in ARRIVES if name in state}
+        return {**decided(state), "provenance": tags}
+    return decided(state)
+
+
+def decided(state: ClaimState) -> ClaimState:
     screened = "fraud_screening" in state.get("completed", [])
     # No default: after screening, a missing score raises instead of reading as 0.0.
     if screened and state["fraud_score"] > FRAUD_THRESHOLD:
+        return {"decision": "refer"}
+    # Chapter 14's rule, for every graph: it may refer a claim, never clear one (v1.1)
+    if screened and state.get("screening_basis") == WITHOUT_HISTORY:
         return {"decision": "refer"}
     if "payment_ref" in state:
         return {"decision": "paid"}
@@ -72,7 +85,8 @@ def claims_intake(state: ClaimState) -> ClaimState:
 
 
 def build_graph(workers: Mapping[str, Node],
-                checkpointer: BaseCheckpointSaver[Any] | None = None) -> ClaimGraph:
+                checkpointer: BaseCheckpointSaver[Any] | None = None,
+                intake: Node = claims_intake) -> ClaimGraph:
     def next_step(state: ClaimState) -> str:
         if "decision" in state:
             return END
@@ -80,7 +94,7 @@ def build_graph(workers: Mapping[str, Node],
         return next((w for w in workers if w not in done), END)
 
     graph = StateGraph(ClaimState)
-    graph.add_node("claims_intake", claims_intake)
+    graph.add_node("claims_intake", intake)
     for name, node in workers.items():
         graph.add_node(name, node)
         graph.add_edge(name, "claims_intake")  # every worker reports to the hub
