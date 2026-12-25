@@ -20,6 +20,8 @@ FRAUD_SIGNALS: dict[str, Callable[[Claim], bool]] = {
 }
 BASE_SCORE = 40.0
 POINTS_PER_SIGNAL = 14.0
+# What Risk's answer says of a screening made without the shop's history (Chapter 14)
+WITHOUT_HISTORY = "without estimate history"
 
 PART_PRICES: dict[str, float] = {"bumper": 1_200.0, "door": 1_800.0, "frame": 6_500.0}
 

@@ -14,7 +14,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
-from meridian.agents import estimate_repair, pay, screen_fraud
+from meridian.agents import WITHOUT_HISTORY, estimate_repair, pay, screen_fraud
 from seamkit.ingress import Provenance, merge_provenance, own
 from seamkit.ledger import LedgerEntry, merge_ledger
 from seamkit.runs import saved_first
@@ -75,6 +75,9 @@ def decided(state: ClaimState) -> ClaimState:
     screened = "fraud_screening" in state.get("completed", [])
     # No default: after screening, a missing score raises instead of reading as 0.0.
     if screened and state["fraud_score"] > FRAUD_THRESHOLD:
+        return {"decision": "refer"}
+    # Chapter 14's rule, for every graph: it may refer a claim, never clear one (v1.1)
+    if screened and state.get("screening_basis") == WITHOUT_HISTORY:
         return {"decision": "refer"}
     if "payment_ref" in state:
         return {"decision": "paid"}

@@ -40,7 +40,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 from starlette.types import ASGIApp
 
-from meridian.agents import screen_fraud
+from meridian.agents import WITHOUT_HISTORY, screen_fraud
 from meridian.identity import KEYS, MERIDIAN_TRUSTS, revocation_sources
 from meridian.incident import ForwardingAuth
 from meridian.rates import RATES
@@ -92,7 +92,7 @@ RISK_TERMS_0_1 = replace(RISK_TERMS, revision="2026.10", effective=date(2026, 10
 # Chapter 14: release 2027.02 states how each screening was made. While Risk's own
 # breaker on Northgate's estimate_history is open, Risk screens without the history,
 # and the answer says so in `basis`, never as a silent change in the score.
-BASIS_FULL, BASIS_DEGRADED = "full", "without estimate history"
+BASIS_FULL, BASIS_DEGRADED = "full", WITHOUT_HISTORY
 RISK_TERMS_2027_02 = replace(
     RISK_TERMS, revision="2027.02", effective=date(2027, 2, 1),
     skills={"screen_fraud": replace(SCREEN_FRAUD, outputs=(
