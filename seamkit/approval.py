@@ -4,7 +4,8 @@ An answer to a partner's question is a value, and a value carries no identity: w
 resumes the interrupt types it. When the question is an approval, the asker needs to
 know who approved, so the approver's identity provider signs a statement of exactly
 what was approved: this task, this claim, this amount, this question (by digest), by
-this person in this role.
+this person in this role. Her decision is inside the statement too, so a signed no is
+never read as a yes, and nothing beside the signature is read for what she said.
 
 It rides inside the answer, under the caller's ordinary delegation chain. It is never a
 chain and never sent as one, so no guard reads it as authority: it authorizes nothing,
@@ -29,7 +30,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 
 @dataclass(frozen=True)
 class Approval:
-    """One person's yes to one question on one task."""
+    """One person's decision, yes or no, on one question on one task."""
 
     issuer: str  # the identity provider that knows who the approver is
     approver: str  # the person, as the issuer names her
@@ -39,6 +40,13 @@ class Approval:
     amount: float
     asked: str  # the question's digest, as the partner sent it
     sig: str = ""
+    # What she said, under the signature. A credential signed before this field existed
+    # does not verify with it, so the default can never turn silence into a yes.
+    decision: str = "yes"
+
+
+# Why a verified answer is still no approval: the one refusal that closes the question.
+SAID_NO = "the approver said no"
 
 
 def _payload(approval: Approval) -> bytes:
@@ -87,4 +95,7 @@ def refuse_approval(answer: Mapping[str, Any], keys: Mapping[str, Ed25519PublicK
         return f"the question was for {role}, not {approval.role}"
     if approval.approver in already:
         return f"{approval.approver} has already approved this task"
-    return ""
+    if answer.get("approved", approval.decision == "yes") is not (
+            approval.decision == "yes"):
+        return "the answer and the signed decision disagree"
+    return "" if approval.decision == "yes" else SAID_NO
