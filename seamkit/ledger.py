@@ -72,6 +72,10 @@ class LedgerEntry(TypedDict):
     receipt: NotRequired[str]
     # Chapter 18: the digest of the seam cost ledger's entry for this task's charge
     cost: NotRequired[str]
+    # v1.1: this entry did not order its task but found it, ended with nothing done, so
+    # the job is ordered again under a key that follows on; and the job's own key
+    found: NotRequired[bool]
+    job: NotRequired[str]
 
 
 def merge_ledger(current: Mapping[str, LedgerEntry],

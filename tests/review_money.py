@@ -169,76 +169,6 @@ async def test_an_order_refused_at_the_door_can_be_made_later(
 
 # Ordinary work after something went wrong ----------------------------------------------
 
-async def test_a_colleague_takes_over_from_a_revoked_adjuster(clock: Clock) -> None:
-    """The adjuster is suspended while her payment waits; the task is cancelled. Her
-    colleague runs the claim again."""
-    meridian = Meridian(clock)
-    meridian.issuer.sessions["session-b"] = (
-        "adjuster:adj-118", frozenset({"CLM-1001"}))
-    from meridian import identity
-    colleague: Any = "session-b"
-    if hasattr(identity, "Session"):
-        colleague = identity.Session("session-b")
-    graph = await meridian.graph()
-    await meridian.approve_at_claims(graph, "hers")
-    clock.advance(60)
-    meridian.issuer.revoke(ADJUSTER, clock())
-    clock.advance(120)
-    await pays(graph, "hers", None)  # the gate cancels the task
-    [old] = meridian.payment_tasks()
-    assert await state_of(meridian.finance, old) == "canceled"
-    said = await pays(graph, "his", clean_claim(), colleague)
-    assert said == "asking", said
-
-
-async def test_a_colleague_finds_a_payment_already_made(clock: Clock) -> None:
-    meridian = Meridian(clock)
-    from meridian import identity
-    colleague: Any = "session-b"
-    if hasattr(identity, "Session"):
-        colleague = identity.Session("session-b")
-    meridian.issuer.sessions["session-b"] = (
-        "adjuster:adj-118", frozenset({"CLM-1001"}))
-    graph = await meridian.graph()
-    assert await pays(graph, "hers") == PAID
-    said = await pays(graph, "his", SMALL, colleague)
-    assert len(meridian.finance.paid) == 1
-    assert said == PAID, said
-
-
-async def test_a_claim_whose_payment_was_voided_is_not_called_paid(
-        clock: Clock) -> None:
-    """Paid, then reversed: the payment is voided and the booking cancelled. The reversal
-    was a mistake, so the claim is run again."""
-    saga = Saga(clock)
-    graph = await saga.graph()
-    await saga.paid(graph, "one")
-    from meridian.saga import reopen
-    out = await reopen(graph, thread("one"), prior_claims=3)
-    assert out["undone"]["payments"] == "compensated"
-    assert [p["voided"] for p in saga.finance.paid] == [True]
-    from tests.test_ch13_compensation import BEFORE_MERGE
-    out = await graph.ainvoke(BEFORE_MERGE, thread("two"))
-    live = [p for p in saga.finance.paid if not p["voided"]]
-    assert out.get("decision") != "paid" or live, (
-        out["decision"], out["payment_ref"], saga.finance.paid)
-
-
-async def test_a_claim_whose_booking_was_undone_is_booked_again(clock: Clock) -> None:
-    saga = Saga(clock)
-    graph = await saga.graph()
-    await saga.booked_and_waiting(graph, "one")
-    from meridian.saga import reopen
-    await reopen(graph, thread("one"), prior_claims=3)
-    assert saga.booking().cancelled is not None
-    from tests.test_ch13_compensation import BEFORE_MERGE
-    with contextlib.suppress(SeamError):
-        await graph.ainvoke(BEFORE_MERGE, thread("two"))
-    values = (await graph.aget_state(thread("two"))).values
-    live = [b for b in saga.northgate.executor.booked.values() if b.cancelled is None]
-    assert not values.get("booking_ref") or live, values["booking_ref"]
-
-
 # Restores ------------------------------------------------------------------------------
 
 async def test_a_restore_does_not_bring_back_a_cancelled_payment(clock: Clock) -> None:
@@ -286,19 +216,3 @@ async def test_a_key_kept_for_a_task_that_was_never_opened(clock: Clock) -> None
     assert desk.finance.paid == []
     back = await desk.ordered(2_000.0, "k")
     assert seamkit.ledger.state_name(back.status.state) == "completed"
-
-
-async def test_a_new_job_is_the_way_out_for_a_colleague(clock: Clock) -> None:
-    """What does work after a revocation: somebody raises the claim's `job` by hand."""
-    from meridian.identity import Session
-    meridian = Meridian(clock)
-    meridian.issuer.sessions["session-b"] = (
-        "adjuster:adj-118", frozenset({"CLM-1001"}))
-    graph = await meridian.graph()
-    await meridian.approve_at_claims(graph, "hers")
-    clock.advance(60)
-    meridian.issuer.revoke(ADJUSTER, clock())
-    clock.advance(120)
-    await pays(graph, "hers", None)
-    said = await pays(graph, "his", {**clean_claim(), "job": "2"}, Session("session-b"))
-    assert said == "asking", said

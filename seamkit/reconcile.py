@@ -24,7 +24,7 @@ from a2a.utils.errors import TaskNotFoundError
 from langchain_core.runnables import RunnableConfig
 
 import seamkit.ledger
-from seamkit.errors import PartnerFailed, PartnerUnavailable
+from seamkit.errors import MadeByAnother, PartnerFailed, PartnerUnavailable
 from seamkit.ledger import TERMINAL, LedgerEntry, state_name
 from seamkit.push import WakeQueue
 from seamkit.remote import RemoteAgentNode
@@ -142,6 +142,8 @@ class Reconciler:
                         else await node.lookup(entry))
         except PartnerUnavailable as exc:
             return verdict("unreadable", detail=exc.detail)
+        except MadeByAnother as exc:  # somebody else's order did this entry's job
+            return verdict("unreadable", exc.task_id, exc.detail)
         except PartnerFailed as exc:
             if not_found(exc):  # a recorded id the partner no longer holds
                 return verdict("lost", detail=f"the entry says {entry['state']}")

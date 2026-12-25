@@ -44,6 +44,8 @@ class OrderBook:
     # key -> when it was first about to leave; NOT_YET if only its intent was written.
     # A key that is not here at all is another book's, and may have left.
     orders: MutableMapping[str, float] = field(default_factory=dict)
+    # key -> the task that did the job, from when its compensation is about to be sent
+    undone: MutableMapping[str, str] = field(default_factory=dict)
 
     def write(self, key: str) -> None:
         self.orders.setdefault(key, NOT_YET)
@@ -63,6 +65,14 @@ class OrderBook:
 
     def may_have_left(self, key: str) -> bool:
         return self.orders.get(key) != NOT_YET
+
+    def undo(self, key: str, task_id: str) -> None:
+        """A compensation of this job is about to go out: from here on it may be undone."""
+        self.undone[key] = task_id
+
+    def stands(self, key: str) -> None:
+        """The partner refused to undo it: the job is still done."""
+        self.undone.pop(key, None)
 
     def first(self, key: str, otherwise: float) -> float:
         """When the first send can have left: the earliest anybody here knows of."""

@@ -45,6 +45,16 @@ class PartnerRejected(SeamError):
     """The partner refused the task."""
 
 
+class MadeByAnother(SeamError):
+    """The job was ordered already, under another person, whose task this one may not
+    read. The error names the task: a person looks at it, or raises the claim's `job`."""
+
+
+class JobUndone(SeamError):
+    """The job was done, and a compensation undid it. It is not done any more, and it is
+    not ordered again by itself: a person raises the claim's `job` for that."""
+
+
 class MalformedAnswer(SeamError):
     """The task completed, but its artifact lacks a field the seam maps into state,
     or carries one in a shape the seam's contract does not allow."""

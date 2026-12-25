@@ -60,7 +60,8 @@ def claims_agent(connections: Mapping[str, PartnerConnection],
     """`store` keeps the threads, the tasks and the orders in a file. Without one they
     are gone with the process, which is for tests."""
     graph = build_a2a_graph(connections, FileSaver(store) if store else InMemorySaver(),
-                            issuer=issuer, orders=OrderBook(store.rows("orders"))
+                            issuer=issuer, orders=OrderBook(
+                                store.rows("orders"), store.rows("undone"))
                             if store else None)
     tasks = FileTaskStore(store) if store else EndedStays()
     executor = GraphExecutor(graph, "claim_decision", to_input=dict,
