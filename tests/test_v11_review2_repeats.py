@@ -1,58 +1,36 @@
-"""Second review of the v1.1 repairs, payments. Each test states what should hold; a
-failing one is a finding. Run: pytest tests/review2_money.py"""
+"""v1.1 after the second review: a key sent again while Finance's store is slow or fails,
+and many orders at once. One key, one payment, and the caller gets its answer."""
 
 import asyncio
 import contextlib
 from collections.abc import Iterator
 from typing import Any
 
-import httpx
 import pytest
+from a2a.helpers import get_data_parts
 from a2a.server.context import ServerCallContext
 from a2a.types import CancelTaskRequest
-from langgraph.types import Command
 
 import seamkit.ledger
 from meridian.drill import T0
-from meridian.identity import Session
-from meridian.saga import reopen
 from meridian.samples import clean_claim
 from seamkit.drill import Clock
-from seamkit.errors import PartnerUnavailable, SeamError
-from tests.test_ch12_retries import PAY, Meridian, handler_of
-from tests.test_ch13_compensation import BEFORE_MERGE, BOOKING, Saga
-from tests.v11_review import FA_12, Desk, nobody, standing, state_of, tried
-from tests.wire import thread
+from tests.test_ch12_retries import Meridian, handler_of
+from tests.v11_review import FA_12, Desk, nobody, state_of, tried
 
 pytestmark = pytest.mark.anyio
-
-SMALL: Any = {**clean_claim(), "amount": 2_000.0}
-COLLEAGUE = Session("session-adj-118")
 
 
 @pytest.fixture(autouse=True)
 def clock(monkeypatch: pytest.MonkeyPatch) -> Iterator[Clock]:
+    """One clock for every owner: Meridian's issuer, the partners, and the ledger."""
     shared = Clock(T0)
     monkeypatch.setattr(seamkit.ledger, "CLOCK", shared)
     yield shared
 
 
-# A compensation that did nothing -------------------------------------------------------
-
-# The saga gives up on a step that was made ---------------------------------------------
-
-# `job` on the thread that was refused --------------------------------------------------
-
-# A key re-run while the first attempt still works --------------------------------------
-
-@pytest.mark.parametrize("pause", [0.0, 0.1])
-@pytest.mark.parametrize("amount", [2_000.0, 3_000.0])
-async def test_a_repeat_after_a_first_save_that_failed_gets_its_answer(
-        clock: Clock, amount: float, pause: float) -> None:
-    """Finance's store fails one write, which the run behind it does not notice. The
-    repeat, at once or later, is answered with the payment, or with the question."""
-    desk = Desk(clock)
-    store = desk.finance.executor.store
+def fails_once(store: Any) -> None:
+    """Finance's store fails its next write."""
     save, left = store.save, [1]
 
     async def flaky(task: Any, context: ServerCallContext) -> None:
@@ -61,7 +39,17 @@ async def test_a_repeat_after_a_first_save_that_failed_gets_its_answer(
             raise OSError("the store is locked")
         await save(task, context)
 
-    store.save = flaky  # type: ignore[method-assign]
+    store.save = flaky
+
+
+@pytest.mark.parametrize("pause", [0.0, 0.1])
+@pytest.mark.parametrize("amount", [2_000.0, 3_000.0])
+async def test_a_repeat_after_a_first_save_that_failed_gets_its_answer(
+        clock: Clock, amount: float, pause: float) -> None:
+    """Finance's store fails one write, which the run behind it does not notice. The
+    repeat, at once or later, is answered with the payment, or with the question."""
+    desk = Desk(clock)
+    fails_once(desk.finance.executor.store)
     with pytest.raises(OSError, match="locked"):
         await desk.ordered(amount, "k")
     await asyncio.sleep(pause)
@@ -69,6 +57,24 @@ async def test_a_repeat_after_a_first_save_that_failed_gets_its_answer(
     assert len(desk.finance.paid) == int(amount == 2_000.0)
     assert seamkit.ledger.state_name(back.status.state) == (
         "completed" if amount == 2_000.0 else "input-required")
+
+
+async def test_repeats_at_once_get_one_answer_that_can_be_read(clock: Clock) -> None:
+    """The answer is made again from the payments log once, and kept: a read finds it,
+    and the payment it names can be voided."""
+    desk = Desk(clock)
+    fails_once(desk.finance.executor.store)
+    with pytest.raises(OSError, match="locked"):
+        await desk.ordered(2_000.0, "k")
+    three = await asyncio.gather(*(desk.ordered(2_000.0, "k") for _ in range(3)))
+    [paid] = desk.finance.paid
+    assert {(t.id, t.context_id) for t in three} == {(paid["task_id"],
+                                                      three[0].context_id)}
+    for task in three:
+        [artifact] = task.artifacts
+        assert get_data_parts(artifact.parts) == [{"payment_ref": paid["payment_ref"]}]
+        assert [m.message_id for m in task.history] == ["k"]  # how a lost send is found
+    assert await state_of(desk.finance, paid["task_id"]) == "completed"
 
 
 @pytest.mark.parametrize("amount", [2_000.0, 3_000.0])
@@ -103,8 +109,6 @@ async def test_a_repeat_after_a_timeout_on_a_slow_store_opens_one_task(
     assert await desk.finance.approve(back.id, FA_12) == "ok"
     assert len(desk.finance.paid) == 1
 
-
-# Locks ---------------------------------------------------------------------------------
 
 async def test_a_mix_of_orders_answers_and_cancels_never_hangs(clock: Clock) -> None:
     """Eight orders in one conversation, with cancels and yeses, on a slow store: no
@@ -147,8 +151,6 @@ async def test_a_mix_of_orders_answers_and_cancels_never_hangs(clock: Clock) -> 
     assert len(tasks) == len(set(tasks))
 
 
-# Chains of cancelled orders ------------------------------------------------------------
-
 async def test_two_runs_behind_a_chain_of_cancelled_orders_add_one(clock: Clock) -> None:
     meridian = Meridian(clock)
     graph = await meridian.graph()
@@ -159,7 +161,3 @@ async def test_two_runs_behind_a_chain_of_cancelled_orders_add_one(clock: Clock)
     before = len(meridian.payment_tasks())
     await asyncio.gather(*(tried(graph, clean_claim(), f"new-{n}") for n in range(3)))
     assert len(meridian.payment_tasks()) == before + 1
-
-
-# Meridian's outage in the middle of a compensation --------------------------------------
-
