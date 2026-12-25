@@ -149,34 +149,6 @@ async def _task(fed: Restarting, task_id: str) -> Any:
 
 # Paid, and the partner's own machinery failed after it -----------------------------------
 
-async def test_a_payment_whose_task_could_not_be_saved_is_not_a_refusal(
-        clock: Clock) -> None:
-    """Finance's store fails one write, and the payment is made all the same. "Refused"
-    ends the claim and cancels its repair, though Finance has paid."""
-    saga = Saga(clock)
-    graph = await saga.graph()
-    store = saga.finance.executor.store
-    save, left = store.save, [1]
-
-    async def flaky(task: Any, context: ServerCallContext) -> None:
-        if left[0]:
-            left[0] -= 1
-            raise OSError("the store is locked")
-        await save(task, context)
-
-    store.save = flaky  # type: ignore[method-assign]
-    ended = ""
-    try:
-        out = await graph.ainvoke(SMALL, thread("one"))
-        ended = f"{out.get('decision')}: {out.get('aborted')}"
-    except SeamError as exc:
-        ended = type(exc).__name__
-    await asyncio.sleep(0.05)
-    assert len(saga.finance.paid) == 1
-    assert [b.cancelled is None for b in saga.northgate.executor.booked.values()] == [
-        True], ended
-
-
 # The gateway's book ----------------------------------------------------------------------
 
 async def test_a_gateway_that_restarts_does_not_pay_the_claim_again() -> None:

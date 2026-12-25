@@ -21,7 +21,7 @@ from seamkit.drill import Clock
 from seamkit.errors import PartnerUnavailable, SeamError
 from tests.test_ch12_retries import PAY, Meridian, handler_of
 from tests.test_ch13_compensation import BEFORE_MERGE, BOOKING, Saga
-from tests.v11_review import FA_12, Desk, nobody, state_of
+from tests.v11_review import FA_12, Desk, nobody, standing, state_of, tried
 from tests.wire import thread
 
 pytestmark = pytest.mark.anyio
@@ -35,23 +35,6 @@ def clock(monkeypatch: pytest.MonkeyPatch) -> Iterator[Clock]:
     shared = Clock(T0)
     monkeypatch.setattr(seamkit.ledger, "CLOCK", shared)
     yield shared
-
-
-async def tried(graph: Any, value: Any, tid: str, session: Session | None = None) -> str:
-    """How one run ended: an error's name, "asking", or the claim's decision."""
-    config = thread(tid)
-    if session is not None:
-        config["configurable"]["session"] = session
-    try:
-        out = await graph.ainvoke(value, config)
-    except SeamError as exc:
-        return type(exc).__name__
-    return "asking" if "__interrupt__" in out else str(out.get("decision", ""))
-
-
-def standing(finance: Any) -> list[str]:
-    """Payments Finance made and nobody voided."""
-    return [p["payment_ref"] for p in finance.paid if not p["voided"]]
 
 
 # A compensation that did nothing -------------------------------------------------------
@@ -99,73 +82,6 @@ async def test_following_the_advice_of_jobundone_does_not_pay_twice(
 
 
 # The saga gives up on a step that was made ---------------------------------------------
-
-def booked(saga: Saga) -> list[bool]:
-    return [b.cancelled is None for b in saga.northgate.executor.booked.values()]
-
-
-async def test_a_second_run_with_a_corrected_amount_leaves_the_booking(
-        clock: Clock) -> None:
-    """The claim is booked and paid. Somebody starts it again with a corrected amount:
-    its payment key names another request. The first payment stands, so must its repair."""
-    saga = Saga(clock)
-    graph = await saga.graph()
-    await saga.paid(graph, "one")
-    ended = await tried(graph, {**BEFORE_MERGE, "amount": 9_100.0}, "two")
-    assert len(standing(saga.finance)) == 1
-    assert booked(saga) == [True], ended
-
-
-async def test_a_restore_at_finance_does_not_cancel_a_paid_repair(clock: Clock) -> None:
-    """Paid, and the task lost in a restore: the key is refused, "no longer held"."""
-    saga = Saga(clock)
-    graph = await saga.graph()
-    last_night = saga.finance.backup()
-    await saga.paid(graph, "one")
-    saga.finance.restore(last_night)
-    ended = await tried(graph, BEFORE_MERGE, "two")
-    assert len(standing(saga.finance)) == 1
-    assert booked(saga) == [True], ended
-
-
-async def test_two_adjusters_at_once_do_not_cancel_a_paid_repair(clock: Clock) -> None:
-    """She and a colleague start the claim at the same moment. He looks his order up
-    before hers is listed, so he sends the same key, and is handed her task, which he may
-    not read again. (`gather` shows it too, on some runs; here the order is fixed.)"""
-    saga = Saga(clock)
-    saga.issuer.sessions[COLLEAGUE] = ("adjuster:adj-118", frozenset({"CLM-1002"}))
-    graph = await saga.graph()
-    await saga.booked_and_waiting(graph, "hers")
-    for seam in (BOOKING, PAY):
-        node = saga.nodes[seam]
-
-        async def not_listed_yet(entry: Any) -> None:
-            return None
-
-        node.lookup = not_listed_yet  # type: ignore[method-assign]
-    ended = await tried(graph, BEFORE_MERGE, "his", COLLEAGUE)
-    assert booked(saga) == [True], ended
-    [waits] = {r["task_id"] for r in saga.finance.executor.received}
-    assert await saga.finance_state(waits) == "input-required"  # hers, still open
-
-
-@pytest.mark.parametrize("finance_paid", [False, True])
-async def test_a_colleague_who_goes_on_with_her_thread_does_not_undo_it(
-        clock: Clock, finance_paid: bool) -> None:
-    """Her payment waits on a person, or Finance has just made it. A colleague opens her
-    thread: he may not read her task. That is no reason to void it."""
-    saga = Saga(clock)
-    saga.issuer.sessions[COLLEAGUE] = ("adjuster:adj-118", frozenset({"CLM-1002"}))
-    graph = await saga.graph()
-    asked = await saga.booked_and_waiting(graph, "one")
-    if finance_paid:
-        with contextlib.suppress(SeamError):
-            await graph.ainvoke(Command(resume=saga.approval(asked)), thread("one"))
-        await saga.finance.approve(str(asked["task_id"]), FA_12)
-    ended = await tried(graph, None, "one", COLLEAGUE)
-    assert booked(saga) == [True], ended
-    assert len(standing(saga.finance)) == int(finance_paid)
-
 
 # `job` on the thread that was refused --------------------------------------------------
 

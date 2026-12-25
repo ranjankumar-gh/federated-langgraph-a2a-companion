@@ -1,6 +1,7 @@
 """Plumbing for the tests that came out of the review of the v1.1 repairs: Finance alone,
 called as its guard would call it (`Desk`) or through its guard, by a client written by
-hand (`Wired`), and what is really in a state file (`rows_of`, `texts_of`)."""
+hand (`Wired`), what is really in a state file (`rows_of`, `texts_of`), and how a run
+and its payment ended (`tried`, `standing`)."""
 
 import base64
 import binascii
@@ -16,14 +17,21 @@ from a2a.server.context import ServerCallContext
 from a2a.types import CancelTaskRequest, Role, SendMessageRequest, Task
 
 from meridian.finance_server import FinancePartner
-from meridian.identity import MANAGER_SESSION, MeridianIssuer, revocation_sources
+from meridian.identity import (
+    MANAGER_SESSION,
+    MeridianIssuer,
+    Session,
+    revocation_sources,
+)
 from seamkit.approval import encode_approval
 from seamkit.delegation import Chain
 from seamkit.drill import Clock
+from seamkit.errors import SeamError
 from seamkit.ledger import question_digest, state_name
 from seamkit.server import KeyedHandler
 from tests.test_ch12_retries import handler_of
 from tests.v11_access import claims_chain, data, message, refusal, rpc
+from tests.wire import thread
 
 FA_12 = "finance:fa-12"  # one of Finance's own approvers
 
@@ -161,3 +169,22 @@ def _strings(value: Any) -> Iterator[str]:
         for name, one in value.items():
             yield name
             yield from _strings(one)
+
+
+# How runs and payments ended ------------------------------------------------------------
+
+async def tried(graph: Any, value: Any, tid: str, session: Session | None = None) -> str:
+    """How one run ended: an error's name, "asking", or the claim's decision."""
+    config = thread(tid)
+    if session is not None:
+        config["configurable"]["session"] = session
+    try:
+        out = await graph.ainvoke(value, config)
+    except SeamError as exc:
+        return type(exc).__name__
+    return "asking" if "__interrupt__" in out else str(out.get("decision", ""))
+
+
+def standing(finance: Any) -> list[str]:
+    """Payments Finance made and nobody voided."""
+    return [p["payment_ref"] for p in finance.paid if not p["voided"]]

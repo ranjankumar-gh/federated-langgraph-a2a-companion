@@ -55,7 +55,9 @@ class OrderBook:
     def leaves(self, key: str, now: float) -> None:
         """The request is about to go out: from here on it may have arrived."""
         if not self.has_left(key):
-            self.orders[key], self.out[key] = now, 0
+            if key in self.orders:  # else another book's: it may have left before
+                self.out[key] = 0
+            self.orders[key] = now
         if key in self.out:
             self.out[key] += 1
 

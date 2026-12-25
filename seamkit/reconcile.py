@@ -42,6 +42,7 @@ ACTIONS: Mapping[str, str] = {
     # Chapter 13: what a compensation could not undo; each one is for people
     "residue": "finding",  # undone, with something left owed or kept
     "refused": "finding",  # the partner said no: never asked again
+    "open": "finding",  # the task may be done, or may still be: nobody has confirmed it
     "uncompensated": "finding",  # no answer, or no task to name: the job takes over
 }
 
