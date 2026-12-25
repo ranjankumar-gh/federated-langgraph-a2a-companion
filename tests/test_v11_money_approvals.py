@@ -8,8 +8,9 @@ from dataclasses import replace
 from typing import Any
 
 import pytest
-from a2a.helpers import new_data_message
-from a2a.types import Role, SendMessageRequest
+from a2a.helpers import get_data_parts, new_data_message
+from a2a.server.context import ServerCallContext
+from a2a.types import CancelTaskRequest, Role, SendMessageRequest, Task
 from langgraph.types import Command
 
 import seamkit.ledger
@@ -27,9 +28,10 @@ from meridian.inprocess import ClaimGraph
 from meridian.samples import clean_claim
 from seamkit.approval import decode_approval, encode_approval, refuse_approval
 from seamkit.drill import Clock
-from seamkit.errors import PartnerFailed, TaskUnfinished
+from seamkit.errors import PartnerFailed, TaskUnfinished, WaitExpired
 from seamkit.resume import wake
-from tests.test_ch10_resume import TwoParty, asked_of, context
+from seamkit.server import KeyedHandler
+from tests.test_ch10_resume import DAY, TwoParty, asked_of, context
 from tests.wire import thread
 
 pytestmark = pytest.mark.anyio
@@ -198,10 +200,109 @@ async def test_no_message_answers_finances_own_question(clock: Clock) -> None:
     said = new_data_message({"approver": FA_12}, role=Role.ROLE_USER, task_id=task_id,
                             context_id=task.context_id)
     said.metadata.update({"skill": "pay_claim"})
-    handler = meridian.finance.guard.app.state.handler  # type: ignore[attr-defined]
-    back = await handler.on_message_send(SendMessageRequest(message=said), context())
+    back = await handler_of(meridian).on_message_send(
+        SendMessageRequest(message=said), context())
+    assert isinstance(back, Task)
     assert seamkit.ledger.state_name(back.status.state) == "working"
     assert meridian.finance.paid == []
     await meridian.finance.approve(task_id, "finance:fa-31")
     assert [p["approvers"] for p in meridian.finance.paid] == [
         [MANAGER, "finance:fa-31"]]
+
+
+# B3: calling a payment off closes its question ----------------------------------------
+
+def handler_of(meridian: TwoParty) -> KeyedHandler:
+    """Finance's request handler behind its guard, whose own checks are not at issue."""
+    handler: KeyedHandler = (
+        meridian.finance.guard.app.state.handler)  # type: ignore[attr-defined]
+    return handler
+
+
+async def call_off(meridian: TwoParty, task_id: str) -> str:
+    back = await handler_of(meridian).on_cancel_task(CancelTaskRequest(id=task_id),
+                                                     context())
+    assert back is not None
+    return seamkit.ledger.state_name(back.status.state)
+
+
+@pytest.mark.parametrize("shipped", ["", "2026.12.1"])
+async def test_a_yes_after_the_cancel_pays_nothing(clock: Clock, shipped: str) -> None:
+    """A new release's handler never opened the task, so the SDK cancels it in the store
+    and the executor hears nothing: the question has to close there too."""
+    meridian = TwoParty(clock)
+    graph, task_id = await at_finance(meridian, "off")
+    if shipped:
+        meridian.finance.ship(shipped)
+    assert await call_off(meridian, task_id) == "canceled"
+    with pytest.raises(ApprovalRefused):
+        await meridian.finance.approve(task_id, FA_12)
+    assert await state_at_finance(meridian, task_id) == "canceled"
+    assert meridian.finance.paid == []
+    assert await wake(graph, thread("off"), set()) == PartnerFailed.__name__
+
+
+async def test_a_yes_after_claims_stopped_waiting_pays_nothing(clock: Clock) -> None:
+    meridian = TwoParty(clock)
+    graph, task_id = await at_finance(meridian, "late")
+    clock.advance(4 * DAY)  # past Claims' 72 hours
+    assert await wake(graph, thread("late"), set()) == WaitExpired.__name__
+    with pytest.raises(ApprovalRefused):
+        await meridian.finance.approve(task_id, FA_12)
+    assert await wake(graph, thread("late"), set()) == PartnerFailed.__name__
+    assert await state_at_finance(meridian, task_id) == "canceled"
+    assert meridian.finance.paid == []
+
+
+async def test_a_held_yes_dies_with_its_task(clock: Clock) -> None:
+    """The yes came on an expired chain and was kept; the cancel throws it away."""
+    meridian = TwoParty(clock)
+    graph, task_id = await at_finance(meridian, "held")
+    clock.advance(2 * DAY)
+    assert await meridian.finance.approve(task_id, FA_12) == "expired"
+    await call_off(meridian, task_id)
+    assert meridian.finance.executor.held == {}
+    await wake(graph, thread("held"), set())
+    assert meridian.finance.paid == []
+
+
+@pytest.mark.parametrize("first", ["yes", "cancel"])
+async def test_a_yes_and_a_cancel_at_once_agree_on_what_happened(
+        clock: Clock, first: str) -> None:
+    """Every write to Finance's store is slow: whoever wins, the state tells the truth."""
+    meridian = TwoParty(clock)
+    _, task_id = await at_finance(meridian, "race")
+    store = meridian.finance.executor.store
+    save = store.save
+
+    async def slow(task: Task, context: ServerCallContext) -> None:
+        await asyncio.sleep(0.02)
+        await save(task, context)
+
+    store.save = slow  # type: ignore[method-assign]
+    both = [meridian.finance.approve(task_id, FA_12), call_off(meridian, task_id)]
+    said = await asyncio.gather(*(both if first == "yes" else both[::-1]),
+                                return_exceptions=True)
+    state, paid = await state_at_finance(meridian, task_id), len(meridian.finance.paid)
+    assert (state, paid) in {("completed", 1), ("canceled", 0)}
+    assert ("canceled" in said) == (paid == 0)  # nobody was told of a cancel that failed
+
+
+async def test_a_new_order_in_the_same_context_is_not_an_answer(clock: Clock) -> None:
+    """Finance was paused on the old task's question; the new task gets its own."""
+    meridian = TwoParty(clock)
+    _, asked = await asked_on(meridian, "anew")
+    old = await meridian.finance.executor.store.get(str(asked["task_id"]), context())
+    assert old is not None
+    await call_off(meridian, old.id)
+    order = new_data_message({"claim_id": "CLM-1001", "amount": 3_000.0,
+                              "repair_estimate": 3_000.0}, role=Role.ROLE_USER,
+                             context_id=old.context_id)
+    order.metadata.update({"skill": "pay_claim"})
+    back = await handler_of(meridian).on_message_send(
+        SendMessageRequest(message=order), context())
+    assert isinstance(back, Task) and back.id != old.id
+    assert seamkit.ledger.state_name(back.status.state) == "input-required"
+    [question] = get_data_parts(back.status.message.parts)
+    assert "refused" not in question  # asked for the first time, not asked again
+    assert meridian.finance.paid == []

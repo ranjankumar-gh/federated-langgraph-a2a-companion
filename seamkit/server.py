@@ -9,7 +9,9 @@ Since Chapter 10 a question can name who must answer it (`ask`). The executor ke
 question addressed to its own people inside: the task stays working, with a status
 message naming who it waits on and since when, and the partner's own inbox answers it
 later, from outside any request (`answer`). Only a question for the caller crosses, and
-no message answers a question that did not.
+no message answers a question that did not. A task that ends takes its question with it:
+the end of a run and a cancel take turns on the task (`turn`), and each looks at the
+stored task first, so a payment called off is never made and one made is never called off.
 
 A partner that verifies delegation chains puts a Guard (seamkit.delegation) in front of
 this app. The guard leaves the verified chain in the request's auth, and the executor
@@ -26,6 +28,7 @@ import asyncio
 import hashlib
 import json
 import time
+import weakref
 
 from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from dataclasses import asdict, dataclass, field
@@ -55,6 +58,7 @@ from a2a.types import (
     AgentExtension,
     AgentInterface,
     AgentSkill,
+    CancelTaskRequest,
     GetTaskRequest,
     Message,
     SendMessageRequest,
@@ -62,7 +66,7 @@ from a2a.types import (
     TaskArtifactUpdateEvent,
     TaskStatusUpdateEvent,
 )
-from a2a.utils.errors import InvalidParamsError
+from a2a.utils.errors import InvalidParamsError, TaskNotCancelableError
 from a2a.utils.task import apply_history_length
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
@@ -80,8 +84,8 @@ from starlette.routing import BaseRoute, Route
 from seamkit.contract import terms_of
 from seamkit.costs import Meter, ceiling_of
 from seamkit.delegation import Verified
-from seamkit.errors import SeamError
-from seamkit.ledger import state_name
+from seamkit.errors import QuestionClosed, SeamError
+from seamkit.ledger import TERMINAL, state_name
 from seamkit.receipt import NONCE, RECEIPT_URI, ReceiptHalf, answered, digest
 from seamkit.tracing import served
 
@@ -272,6 +276,26 @@ class KeyedHandler(DefaultRequestHandler):
             return task
         return self.countersigner.stamp(task)
 
+    async def on_cancel_task(self, params: CancelTaskRequest,
+                             context: ServerCallContext) -> Task | None:
+        """Cancel, and close the question the task was waiting on.
+
+        The SDK tells the executor only about a task this handler has open. After a
+        release or a restart it writes the state and nobody hears, so the question is
+        closed here, whichever way the SDK took.
+        """
+        executor = self.agent_executor
+        if not isinstance(executor, GraphExecutor):
+            task: Task | None = await super().on_cancel_task(params, context)
+            return task
+        async with executor.turn(params.id):
+            if (executor.done(params.id)
+                    and await self.task_store.get(params.id, context)):
+                raise TaskNotCancelableError  # its work is done; the state will say so
+            task = await super().on_cancel_task(params, context)
+            executor.close(params.id)
+            return task
+
     async def _keyed(self, params: SendMessageRequest,
                      context: ServerCallContext) -> Message | Task:
         message = params.message
@@ -414,6 +438,10 @@ class GraphExecutor(AgentExecutor):
         self.push: PushNotificationSender | None = None  # rings from the inbox too
         self.waiting: dict[str, Waiting] = {}  # task -> a question for our own people
         self.held: dict[str, Any] = {}  # task -> an answer waiting on a fresh chain
+        # Tasks whose work is done, before the store says so; and one lock per task
+        self.ended: set[str] = set()
+        self.turns: weakref.WeakValueDictionary[str, asyncio.Lock] = (
+            weakref.WeakValueDictionary())
         # The partner's own log of what it was asked: one entry per execution.
         self.received: list[dict[str, Any]] = []
         # Task ids whose execution has ended, finished or paused for an answer.
@@ -427,7 +455,8 @@ class GraphExecutor(AgentExecutor):
 
     async def _execute(self, context: RequestContext, queue: EventQueue) -> None:
         assert context.message and context.task_id and context.context_id
-        if context.current_task is None:
+        opens = context.current_task is None
+        if opens:
             await queue.enqueue_event(new_task_from_user_message(context.message))
         updater = TaskUpdater(queue, context.task_id, context.context_id)
         await updater.start_work()
@@ -438,14 +467,24 @@ class GraphExecutor(AgentExecutor):
                                                    "task_id": context.task_id,
                                                    "inbound_key":
                                                        context.message.message_id,
-                                                   **self.configure(call)}}
+                                                   **self.configure(call)},
+                                  # every checkpoint says whose question it stopped on
+                                  "metadata": {"a2a_task": context.task_id}}
         if "ceiling" in call.state:  # Chapter 18: the most the caller will pay
             config["configurable"]["ceiling"] = call.state["ceiling"]
         data = get_data_parts(context.message.parts)[0]
         renewed = context.task_id in self.held
         if renewed:  # a renewal: resume with the held answer
             data = self.held.pop(context.task_id)
-        paused = (await self.graph.aget_state(config)).interrupts
+        head = await self.graph.aget_state(config)
+        # A new task answers nothing, whatever the context was paused on before it
+        paused = () if opens else head.interrupts
+        asker = (head.metadata or {}).get("a2a_task", context.task_id)
+        if paused and asker != context.task_id:
+            await updater.failed(updater.new_agent_message([new_data_part(
+                {"error": QuestionClosed.__name__,
+                 "detail": "its context went on to another task"})]))
+            return
         if paused and not renewed and self._ours(paused[0].value):
             await self._still_waiting(updater)  # no message answers our own people
             return
@@ -465,8 +504,18 @@ class GraphExecutor(AgentExecutor):
         try:
             out = await self.graph.ainvoke(run, config)
         except SeamError as exc:  # our own partner failed us: say so, typed
+            out = exc
+        async with self.turn(updater.task_id):
+            if await self._closed(updater.task_id):  # called off while the run went on
+                raise QuestionClosed(self.name, "the task has ended", updater.task_id)
+            await self._settle(updater, out, config)
+
+    async def _settle(self, updater: TaskUpdater, out: dict[str, Any] | SeamError,
+                      config: RunnableConfig) -> None:
+        """What the run came to, written on its task while no cancel can come between."""
+        if isinstance(out, SeamError):
             await updater.failed(updater.new_agent_message(
-                [new_data_part({"error": type(exc).__name__, "detail": str(exc)})]))
+                [new_data_part({"error": type(out).__name__, "detail": str(out)})]))
             return
         if out.get("__interrupt__"):
             question = out["__interrupt__"][0].value
@@ -481,9 +530,27 @@ class GraphExecutor(AgentExecutor):
             await updater.requires_input(updater.new_agent_message(  # the caller's
                 [new_data_part(question)]))
             return
-        await updater.add_artifact([new_data_part(self.to_artifact(out))],
-                                   name=self.name)
+        artifact = self.to_artifact(out)  # the work leaves the graph here
+        self.ended.add(updater.task_id)
+        await updater.add_artifact([new_data_part(artifact)], name=self.name)
         await updater.complete()
+
+    def turn(self, task_id: str) -> asyncio.Lock:
+        """One at a time on a task: the end of its run, or a cancel."""
+        return self.turns.setdefault(task_id, asyncio.Lock())
+
+    def done(self, task_id: str) -> bool:
+        """Is the task's work done, so that nothing is left to cancel?"""
+        return task_id in self.ended
+
+    def close(self, task_id: str) -> None:
+        """The task has ended: nobody is asked any more, and a kept answer is dropped."""
+        self.waiting.pop(task_id, None)
+        self.held.pop(task_id, None)
+
+    async def _closed(self, task_id: str) -> bool:
+        task = await self.store.get(task_id, ServerCallContext())
+        return task is not None and state_name(task.status.state) in TERMINAL
 
     def _ours(self, question: Any) -> bool:
         """Is this question addressed to one of the partner's own people?"""
@@ -507,7 +574,10 @@ class GraphExecutor(AgentExecutor):
         `holds` is the commit act point: does the chain the task last held still hold?
         If not, the answer is kept and the task asks the caller for a fresh chain.
         """
-        waiting = self.waiting.pop(task_id)
+        waiting = self.waiting.pop(task_id, None)
+        if waiting is None or await self._closed(task_id):
+            self.close(task_id)
+            raise QuestionClosed(self.name, "no question is open on this task", task_id)
         updater = TaskUpdater(StoreWriter(self.store, task_id, waiting.context_id,
                                           self.push), task_id, waiting.context_id)
         why = holds(waiting.config) if holds else "ok"
@@ -524,4 +594,5 @@ class GraphExecutor(AgentExecutor):
 
     async def cancel(self, context: RequestContext, queue: EventQueue) -> None:
         assert context.task_id and context.context_id
+        self.close(context.task_id)
         await TaskUpdater(queue, context.task_id, context.context_id).cancel()

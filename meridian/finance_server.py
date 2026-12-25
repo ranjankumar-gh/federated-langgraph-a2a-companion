@@ -61,7 +61,7 @@ from seamkit.approval import SAID_NO, decode_approval, refuse_approval
 from seamkit.cards import card_digest
 from seamkit.contract import Field, SeamTerms, SkillTerms, publish
 from seamkit.delegation import Guard, Verified, chain_id
-from seamkit.errors import SeamError
+from seamkit.errors import QuestionClosed, SeamError
 from seamkit.ledger import question_digest
 from seamkit.revocation import RevocationSource, checker, still_holds
 from seamkit.server import (
@@ -397,8 +397,12 @@ class FinancePartner:
         state = (await self.graph.aget_state(waiting.config)).values
         if why := self._not_ours(approver, state.get("approvers", [])):
             raise ApprovalRefused("payments", why, task_id)
-        return await self.executor.answer(
-            task_id, {"approver": approver, "approved": approved}, holds=self._holds)
+        try:
+            return await self.executor.answer(
+                task_id, {"approver": approver, "approved": approved},
+                holds=self._holds)
+        except QuestionClosed as exc:  # called off, or answered, while this one came
+            raise ApprovalRefused("payments", exc.detail, task_id) from exc
 
     def _holds(self, config: RunnableConfig) -> str:
         """The commit act point: does the chain the task last held still hold?"""
@@ -411,4 +415,5 @@ class FinancePartner:
     def _received(self, claim: dict[str, Any]) -> PaymentState:
         if "payment_memo" in claim:
             self.memos[str(claim["claim_id"])] = str(claim["payment_memo"])
-        return {"claim": claim}
+        # A new order in a context starts clean: no approval of an earlier one is left
+        return {"claim": claim, "approvers": [], "refused": "", "again": 0}
