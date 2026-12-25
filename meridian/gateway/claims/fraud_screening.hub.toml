@@ -59,3 +59,7 @@ retry = 50.0
 retain_days = 2555
 produce_within_days = 14
 witness = "daily"
+
+[replies.police_report]  # v1.1: what an adjuster may answer Risk with, closed
+type = "string"
+pattern = "PR-[0-9]{4}"

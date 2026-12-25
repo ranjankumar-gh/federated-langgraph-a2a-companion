@@ -102,6 +102,12 @@ def rules_of(expects: "Expectations") -> dict[str, IngressRule]:
             for key, shape in expects.reads.items()}
 
 
+def replies_of(expects: "Expectations") -> dict[str, IngressRule]:
+    """The rules a person's reply to the partner is held to (v1.1)."""
+    return {name: rule_for(name, _shape(spec), spec)
+            for name, spec in expects.replies.items()}
+
+
 def admit(answer: Mapping[str, Any], rules: Mapping[str, IngressRule], seam: str,
           task_id: str, release: str) -> Admitted:
     """Close or quarantine every field of a mapped answer, and tag what gets in."""
@@ -277,6 +283,30 @@ def egress(data: Mapping[str, Any], provenance: Mapping[str, Provenance], owner:
         raise UntrustedEgress(seam, "; ".join(found))
 
 
+def unfit_reply(reply: Any, rules: Mapping[str, IngressRule], owner: str,
+                policy: "CrossingPolicy", seam: str) -> str:
+    """Why a person's reply may not cross, or "". Every field has to be one the seam
+    answers with, closed, and of a class `owner` may hold: typed words carry no tag,
+    so free text never crosses."""
+    if not isinstance(reply, Mapping):
+        return "the reply has no fields"
+    allowed = policy.allowed.get(owner, frozenset())
+    found: list[str] = []
+    for name, value in reply.items():
+        if (rule := rules.get(name)) is None:
+            found.append(f"{name} is no part of the answer")
+            continue
+        if (kind := policy.classes.get(name, "unclassified")) not in allowed:
+            found.append(f"{name} is {kind} data, which may not cross to {owner}")
+        try:
+            if rule.kind == "text":
+                raise MalformedAnswer(seam, "free text")
+            closed_value(rule, value, seam, "", [])
+        except MalformedAnswer:
+            found.append(f"{name} is not a closed value")
+    return "; ".join(found)
+
+
 def withhold(update: Mapping[str, Any],
              rules: Mapping[str, IngressRule]) -> dict[str, Any]:
     """A tool result for a model that can act: values, and no text."""
@@ -292,5 +322,6 @@ def _shape(spec: Mapping[str, Any]) -> "Field":
 
 
 __all__ = ["Admitted", "IngressRule", "Kind", "Provenance", "UntrustedEgress", "admit",
-           "clean", "derive", "egress", "log_findings", "merge_provenance", "own", "quote",
-           "rule_for", "rules_of", "signals", "tag", "withhold"]
+           "clean", "derive", "egress", "log_findings", "merge_provenance",
+           "own", "quote", "replies_of", "rule_for", "rules_of", "signals", "tag", "unfit_reply",
+           "withhold"]

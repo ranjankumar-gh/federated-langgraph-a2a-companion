@@ -93,6 +93,7 @@ from seamkit.ingress import (
     log_findings,
     quote,
     tag,
+    unfit_reply,
     withhold,
 )
 from seamkit.jobs import OrderBook, job_key
@@ -172,6 +173,8 @@ class SeamSpec:
     retry: RetryPolicy = NO_RETRY
     lookup: bool = False
     commits: bool = False  # a task changes something at the partner: once per job
+    # field of a person's reply -> its rule (v1.1); a field with none doesn't cross
+    replies: Mapping[str, IngressRule] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -477,6 +480,8 @@ class RemoteAgentNode:
             task = await self._get(entry["task_id"], entry.get("traceparent", ""))
             if self._waits_for_us(task) and entry["state"] == "input-required":
                 reply = said = interrupt(question_of(task))  # asked once recorded
+                while why := self.unfit(reply):  # not sent: asked again, with the reason
+                    reply = said = interrupt({**question_of(task), "refused": why})
                 task = await self._send(reply, entry)  # same task, same context
             elif (self.breaker and entry["state"] != "failed"
                   and state_name(task.status.state) == "failed"):
@@ -490,6 +495,11 @@ class RemoteAgentNode:
         if moved(entry, seen):  # record what came back, map it next entry
             return {"ledger": {name: seen}}
         return self._outcome(task)  # unchanged and unfinished: raises, task recorded
+
+    def unfit(self, reply: Any) -> str:
+        """Why a person's reply may not cross, or "" (v1.1). This node has no crossing
+        policy to hold it to, as before Chapter 8; FilteredNode has."""
+        return ""
 
     def _accounted(self, entry: LedgerEntry, seen: LedgerEntry, task: Task,
                    said: Mapping[str, Any] | None) -> LedgerEntry:
@@ -965,12 +975,19 @@ def sent_at(entry: LedgerEntry, timeout: float) -> float:
 class FilteredNode(RemoteAgentNode):
     """The node with the two halves of the ingress filter that need the run's state.
 
-    Before a send: egress, against the provenance of every field the seam sends. After
+    Before a send: egress, against the provenance of every field the seam sends, and
+    against the seam's own rules for what a person replies. After
     a completed answer: the provenance tag of every field the answer wrote, under
     `provenance`, beside the update. RemoteAgentNode.__call__ is unchanged.
     """
 
     policy: CrossingPolicy = NO_CROSSING  # whose classes may cross to which owner
+
+    def unfit(self, reply: Any) -> str:
+        if self.seam.rules is None:
+            return ""
+        return unfit_reply(reply, self.seam.replies, self.seam.owner, self.policy,
+                           self.seam.name)
 
     async def __call__(self, state: Mapping[str, Any]) -> dict[str, Any]:
         entry = state.get("ledger", {}).get(self.seam.name)

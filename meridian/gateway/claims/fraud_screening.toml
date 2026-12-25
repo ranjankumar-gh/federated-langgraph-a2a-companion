@@ -59,3 +59,7 @@ retry = 50.0  # Risk honours no key: every resend is a screening read again
 retain_days = 2555  # seven years, the longest a claim is contested
 produce_within_days = 14  # the regulator's deadline for a pack
 witness = "daily"  # Risk signs the head of Claims' receipt log every day
+
+[replies.police_report]  # v1.1: what an adjuster may answer Risk with, closed
+type = "string"
+pattern = "PR-[0-9]{4}"

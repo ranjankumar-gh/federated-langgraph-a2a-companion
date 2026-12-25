@@ -37,3 +37,10 @@ target = 0.95  # Finance promises 3 s at p95: 95 sends in 100 inside it
 seconds = 3.0
 window_days = 28  # a design value for Meridian, not a benchmark
 alert = 0.5  # half the window's budget spent pages both owners
+
+[replies.approved]  # v1.1: what an approver's answer to Finance is made of, closed
+type = "boolean"
+
+[replies.approval]  # the signed approval, encoded; Finance checks the signature
+type = "string"
+pattern = "eyJ[A-Za-z0-9_-]{100,1000}={0,2}"
