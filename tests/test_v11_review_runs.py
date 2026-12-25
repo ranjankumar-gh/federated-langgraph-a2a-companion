@@ -135,17 +135,20 @@ async def test_a_stream_read_halfway_holds_its_thread_for_a_stated_time(
     assert (await graph.ainvoke(None, thread("s")))["payment_ref"] == PAID
 
 
-async def test_a_wake_that_found_the_thread_busy_is_not_forgotten(
+async def test_a_wake_that_found_the_thread_busy_says_so(
         clock: Clock, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The queue goes on to its other threads. The backstop sweep looks at this one."""
     monkeypatch.setattr(seamkit.runs, "TURN_WAIT", 0.05)
     graph = await Meridian(clock).graph()
     queue = WakeQueue(graph, thread)
+    await graph.ainvoke(SMALL, thread("done"))
     stream: Any = graph.astream(SMALL, thread("s"))
     await anext(stream)
     queue.ring("s")
-    assert await queue.drain() == {"s": "ThreadBusy"}
+    queue.ring("done")
+    assert await queue.drain() == {"s": "ThreadBusy", "done": "done"}
+    assert queue.running == set()
     await stream.aclose()
-    assert await queue.drain() == {"s": "done"} and queue.pending == {}
 
 
 async def test_a_run_that_was_given_up_leaves_the_turn_as_it_was(clock: Clock) -> None:

@@ -93,7 +93,8 @@ class History:
             signed = self.fed.issuer.approve(
                 MANAGER_SESSION, str(asked["task_id"]), str(asked["claim_id"]),
                 float(asked["amount"]), str(asked["asked"]))
-            value = Command(resume={"approved": True, "approval": encode_approval(signed)})
+            value = Command(resume={"approved": True,
+                                    "approval": encode_approval(signed)})
         return await self.runs(value, thread(tid))
 
     async def finance_approves(self) -> None:

@@ -244,7 +244,7 @@ async def test_a_message_does_not_change_whom_a_task_waits_on(clock: Clock) -> N
     assert await desk.finance.approve(one.id, FA_12) == "ok"
 
 
-# D14: at a partner with no payments log, whose store is slow -----------------------------
+# D14: at a partner with no payments log, whose store is slow ----------------------------
 
 async def test_a_cancel_after_the_result_left_the_graph_is_refused() -> None:
     """The screening is done, and the store has not heard so yet. The caller of the

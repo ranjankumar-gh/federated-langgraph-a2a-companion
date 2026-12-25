@@ -34,7 +34,6 @@ from starlette.routing import Route
 
 import seamkit.ledger
 from seamkit.breaker import SeamBreaker
-from seamkit.errors import ThreadBusy
 from seamkit.ledger import TERMINAL, LedgerEntry
 from seamkit.remote import CrossingRecord, RemoteAgentNode, log_crossing
 from seamkit.resume import sweep, wake
@@ -99,8 +98,6 @@ class WakeQueue:
                 continue  # its own run is reading the task; drain again after it ends
             del self.pending[thread]
             woken[thread] = await wake(self.graph, self.configs(thread), self.running)
-            if woken[thread] == ThreadBusy.__name__:  # not run: it still rings
-                self.ring(thread)
         return woken
 
     async def run(self, values: Any, config: RunnableConfig) -> Any:
