@@ -63,8 +63,8 @@ class CardUntrusted(SeamError):
 
     The card is not the expected owner's, the skill is not approved on it, the skill is
     suspended under it, or an answer is over what an unproven skill may decide. Raised
-    by the seam's node before anything is sent, except for the ceiling, which is read
-    off the answer. Only this seam stops.
+    by the seam's node before anything is sent or an open task is read again, except for
+    the ceiling, which is read off the answer. Only this seam stops.
     """
 
 

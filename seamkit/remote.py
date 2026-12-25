@@ -13,7 +13,8 @@ against the shapes the seam depends on before the field map writes it.
 Since Chapter 5, `connect` runs the card trust policy first: a card the policy does not
 trust has no terms worth checking. The send step refuses an untrusted card, an
 unapproved skill, or a suspended one, and every completed answer is observed in the
-skill's track record under the card's digest (the trust gradient).
+skill's track record under the card's digest (the trust gradient). Since v1.1 a recorded
+task is asked about too, before its answer is read.
 
 Since Chapter 8, every completed answer passes the seam ingress filter after the shape
 check and the field map (seamkit.ingress): a closed value is admitted, free text is
@@ -461,6 +462,10 @@ class RemoteAgentNode:
                 self.log(self._record("send", self.seam.sends)(error="BreakerOpen"))
                 raise BreakerOpen(name, why)  # nothing recorded, nothing sent
             return {"ledger": {name: self.intend(state)}}
+        if why := self.partner.refuses(self.seam.skill):  # a resumed run asks as well
+            self.log(self._record("get" if entry["task_id"] else "send", ())(
+                task_id=entry["task_id"], error=CardUntrusted.__name__))
+            raise CardUntrusted(name, why, entry["task_id"])
         sending = {k: state[k] for k in self.seam.sends}
         said: Mapping[str, Any] | None = sending  # what this entry sends, if anything
         if entry["state"] == "unknown":  # sent, answer lost: the same key, or a lookup
