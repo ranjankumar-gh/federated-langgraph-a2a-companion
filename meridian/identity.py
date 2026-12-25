@@ -14,6 +14,7 @@ adjuster does not take it with her, and it grants the compensating skills and no
 else. Every link Claims mints under it names the one task it undoes.
 """
 
+import hashlib
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -24,7 +25,9 @@ from seamkit.approval import Approval, sign_approval
 from seamkit.delegation import Chain, Grant, Link, Trust, chain_id, run_value, sign
 from seamkit.errors import DelegationRefused
 from seamkit.revocation import (
+    Kept,
     ListUnavailable,
+    RevocationFile,
     RevocationList,
     RevocationSource,
     revoked,
@@ -107,6 +110,11 @@ CANCEL_LIFETIME = 60.0  # a cancel root's life, if the list does not end it soon
 REVOCATION_URL = "http://idp.meridian.test/revocations"  # where partners pull it
 
 
+def _hashed(session: str) -> str:
+    """A session as the file keeps it: enough to refuse it, not enough to use it."""
+    return hashlib.sha256(session.encode()).hexdigest()
+
+
 @dataclass
 class MeridianIssuer:
     """The token exchange at the root of every Meridian chain."""
@@ -127,6 +135,21 @@ class MeridianIssuer:
     # The closer: what an adjuster's root grants. The hub shape's root names one more
     # field, the estimate history Claims now reads and sends on to Risk.
     grant: Grant = ROOT
+    # v1.1: where revocations outlive this process. None keeps them in memory, which
+    # does only while the keys live there too, as they do here: a restart with keys that
+    # are kept would sign a list with nobody on it.
+    kept: RevocationFile | None = None
+    _serial: int = 0  # the last list's number
+    _ended: set[str] = field(default_factory=set)  # hashes of the sessions revoked
+
+    def __post_init__(self) -> None:
+        if self.kept is None:
+            return
+        held = self.kept.load()  # missing or damaged: this issuer does not start
+        self.revoked = {**self.revoked, **held.subjects}
+        self._serial, self._ended = held.serial, set(held.sessions)
+        self.sessions = {token: who for token, who in self.sessions.items()
+                         if _hashed(token) not in self._ended}
 
     def exchange(self, session: str) -> Chain:
         """An adjuster's session in, a root link addressed to Claims out."""
@@ -161,14 +184,23 @@ class MeridianIssuer:
         for session, (who, _) in list(self.sessions.items()):
             if who == subject:
                 del self.sessions[session]  # no exchange will answer for her again
+                self._ended.add(_hashed(session))
                 self._roots.pop(session, None)  # the cache was the first zombie
         # Links carry no issue time, so the cut is in expiry terms: every root
         # issued before `at` expires before at + ROOT_LIFETIME.
-        self.revoked[subject] = at + ROOT_LIFETIME
+        self.revoked[subject] = self._cut(subject, at + ROOT_LIFETIME)
         return self.publish(at)
 
+    def _cut(self, subject: str, cut: float) -> float:
+        """A cut only ever moves later (v1.1). An entry dated earlier than the last one
+        doesn't shorten it, and one entered late covers every root made until now."""
+        return max(cut, self.now() + ROOT_LIFETIME, self.revoked.get(subject, cut))
+
     def publish(self, now: float) -> RevocationList:
-        serial = self._list.serial + 1 if self._list else 1
+        serial = self._serial + 1
+        if self.kept is not None:  # saved first: no list says what a restart forgets
+            self.kept.save(Kept(serial, dict(self.revoked), frozenset(self._ended)))
+        self._serial = serial
         self._list = sign_list(RevocationList(
             ISSUER, serial, now, now + LIST_EVERY, dict(self.revoked)), self.key)
         return self._list
@@ -178,7 +210,10 @@ class MeridianIssuer:
         if not self.serving:
             raise ListUnavailable(REVOCATION_URL)
         if self._list is None or self.now() >= self._list.next_update:
-            return self.publish(self.now())
+            try:
+                return self.publish(self.now())
+            except OSError as exc:  # the file can't be written: partners go stale
+                raise ListUnavailable(f"revocations not saved: {exc}") from exc
         return self._list
 
     def revoked_id(self, chain: str) -> str:
