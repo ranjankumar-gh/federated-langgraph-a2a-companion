@@ -7,7 +7,8 @@ rows in named spaces, and each write is on the disk before the call that made it
 returns. Three things are served from it:
 
 - `rows` gives a dict that writes itself through: keys, stops, payments, orders;
-- `FileTaskStore` is the SDK's in-memory task store, written through;
+- `FileTaskStore` is the SDK's in-memory task store, written through (`EndedStays` is
+  the same without a file);
 - `FileSaver` is LangGraph's in-memory checkpointer, written through.
 
 A file belongs to one process. A second one that opens it is refused at once: two
@@ -18,7 +19,7 @@ import base64
 import json
 import sqlite3
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from pathlib import Path
 from typing import Any, TypeVar, cast
 
@@ -28,6 +29,8 @@ from a2a.types import Task
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import ChannelVersions, Checkpoint, CheckpointMetadata
 from langgraph.checkpoint.memory import InMemorySaver
+
+from seamkit.ledger import TERMINAL, state_name
 
 K = TypeVar("K")
 V = TypeVar("V")
@@ -164,20 +167,52 @@ class Rows(dict[K, V]):
         super().clear()
 
 
-class FileTaskStore(InMemoryTaskStore):
-    """The SDK's task store, every saved task in the file under its owner's name."""
+class EndedStays(InMemoryTaskStore):
+    """The SDK's in-memory task store, with one rule: a task that has ended stays so.
 
-    def __init__(self, store: FileStore, space: str = "tasks") -> None:
+    The SDK (1.2.2) keeps its own copy of a task while a message on it is answered, and
+    writes that copy back. If the task ended meanwhile, from the partner's own inbox, a
+    completed payment would read "working" again, or "failed".
+
+    `ended` says how each task ended. A partner that restores its tasks from a backup
+    leaves this log alone, as it does its payments.
+    """
+
+    def __init__(self, ended: MutableMapping[str, str] | None = None) -> None:
         super().__init__()
-        self.file, self.space = store, space
-        for key, value in store.read(space).items():
-            owner, task_id = json.loads(key)
-            self.owners().setdefault(owner, {})[task_id] = Task.FromString(
-                _back(json.loads(value)))
+        self.ended: MutableMapping[str, str] = {} if ended is None else ended
 
     def owners(self) -> dict[str, dict[str, Task]]:
         """owner -> its tasks, as the SDK holds them."""
         return self._impl.tasks
+
+    def keep(self, owner: str, task_id: str) -> None:
+        """Write one task as it stands now. There is no file here to write it to."""
+
+    async def save(self, task: Task, context: ServerCallContext) -> None:
+        held = await self.get(task.id, context)
+        if held is None or state_name(held.status.state) not in TERMINAL:
+            await super().save(task, context)
+            self.log(task)
+
+    def log(self, task: Task) -> None:
+        if (state := state_name(task.status.state)) in TERMINAL:
+            self.ended[task.id] = state
+
+
+class FileTaskStore(EndedStays):
+    """The task store, every saved task in the file under its owner's name."""
+
+    def __init__(self, store: FileStore, space: str = "tasks",
+                 ended: MutableMapping[str, str] | None = None) -> None:
+        super().__init__(ended)
+        self.file, self.space = store, space
+        for key, value in store.read(space).items():
+            owner, task_id = json.loads(key)
+            task = Task.FromString(_back(json.loads(value)))
+            self.owners().setdefault(owner, {})[task_id] = task
+            if task_id not in self.ended:  # it ended just before the process did
+                self.log(task)
 
     def keep(self, owner: str, task_id: str) -> None:
         """Write one task as it stands now; one that is gone is deleted."""
@@ -267,4 +302,4 @@ class FileSaver(InMemorySaver):
         self.file.write(self.space, kept, clear=True)
 
 
-__all__ = ["FileSaver", "FileStore", "FileTaskStore", "Rows"]
+__all__ = ["EndedStays", "FileSaver", "FileStore", "FileTaskStore", "Rows"]

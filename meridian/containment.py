@@ -277,7 +277,8 @@ async def build_contained(
                                            SAGA_TRUST, expects=CONTAINED_EXPECTATIONS)
     breakers = contained_breakers()
     nodes = a2a_workers(connections, log, CONTAINED_SEAMS, issuer,
-                        orders=OrderBook(store.rows("orders")) if store else None)
+                        orders=OrderBook(store.rows("orders"), store.rows("undone"))
+                        if store else None)
     for name, node in nodes.items():
         node.breaker = breakers[name]
     undoer = compensator(undo, log, issuer, findings, forward=nodes)

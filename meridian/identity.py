@@ -16,8 +16,10 @@ else. Every link Claims mints under it names the one task it undoes.
 
 import hashlib
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping, MutableMapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+from typing import Any
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -42,6 +44,7 @@ from seamkit.revocation import (
     revoked,
     sign_list,
 )
+from seamkit.runs import PLAIN_SESSION
 
 ISSUER = "meridian-idp"
 
@@ -162,7 +165,7 @@ class MeridianIssuer:
     # the list that says so, and every root issued, by chain id, for the resume gate.
     revoked: dict[str, float] = field(default_factory=dict)
     serving: bool = True  # False: the list endpoint is down (the drill cuts it)
-    issued: dict[str, Link] = field(default_factory=dict)
+    issued: MutableMapping[str, Link] = field(default_factory=dict)
     _list: RevocationList | None = None
     _undo: dict[str, Chain] = field(default_factory=dict)  # claim -> compensation root
     # The closer: what an adjuster's root grants. The hub shape's root names one more
@@ -198,6 +201,17 @@ class MeridianIssuer:
                          grant.hops, expires), self.key)
         self.issued[chain_id((root,))] = root
         return (root,)
+
+    @contextmanager
+    def recording(self, issued: MutableMapping[str, Link]) -> Iterator[None]:
+        """Keep every root issued in `issued` too, a file's rows, while this lasts. It
+        is still the one issuer: a copy would not hear who is revoked (v1.1)."""
+        issued.update(self.issued)
+        self.issued = issued
+        try:
+            yield
+        finally:  # the file is about to close
+            self.issued = dict(issued)
 
     def approve(self, session: Session | str, task_id: str, claim: str, amount: float,
                 asked: str, approved: bool = True) -> Approval:
@@ -257,7 +271,10 @@ class MeridianIssuer:
         if root is None:
             return f"{chain} was not issued here"  # unknown authority is no authority
         # The issuer's own list, read in place: at home there is no copy to go stale.
-        return revoked((root,), self._list or self.publish(self.now()))
+        current = self._list or self.publish(self.now())
+        if chain in current.chains:  # by the id asked for: a kept root has no signature
+            return f"chain revoked (list {current.serial})"
+        return revoked((root,), current)
 
     def subject_of(self, chain: str) -> str:
         root = self.issued.get(chain)
@@ -300,9 +317,7 @@ class MeridianIssuer:
         if not session:
             raise DelegationRefused("claims", "this run carries no adjuster session")
         if not isinstance(session, Session) and run_value("checkpoint_ns") is not None:
-            raise DelegationRefused("claims", "the run carries its session as plain "
-                                    "text, which LangGraph copies into every "
-                                    "checkpoint: pass a Session")
+            raise DelegationRefused("claims", PLAIN_SESSION)
         root = self._roots.get(session)
         if root is None or root[0].expires - 60 <= self.now():
             root = self._roots[session] = self.exchange(session)
@@ -311,6 +326,19 @@ class MeridianIssuer:
 
 # One issuer per Claims process, shared by every partner connection it opens.
 CLAIMS_ISSUER = MeridianIssuer()
+
+
+def root_row(root: Link) -> list[Any]:
+    """What a file keeps of a root, under its chain's id: whose it was, for which claims,
+    and until when. No signature: the link itself is a credential."""
+    return [root.subject, sorted(root.claims), root.expires]
+
+
+def root_of(row: Sequence[Any]) -> Link:
+    """The root as the resume gate needs it. No partner takes it: nobody signed it."""
+    subject, claims, expires = row
+    return Link(ISSUER, "claims", subject, frozenset(claims), frozenset(), frozenset(),
+                0, expires)
 
 
 def revocation_sources(issuer: MeridianIssuer = CLAIMS_ISSUER,

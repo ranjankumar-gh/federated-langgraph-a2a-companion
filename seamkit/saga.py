@@ -214,6 +214,9 @@ class Compensator:
         """Send the compensation under its entry's key, and settle on the answer."""
         asked = {"claim_id": state["claim_id"], "task": forward["task_id"],
                  "ledger": {node.seam.name: undo}}
+        orders = self.forward[step.seam].orders if step.seam in self.forward else None
+        if orders:  # before it is sent: no other run may take the step for done
+            orders.undo(forward["idempotency_key"], forward["task_id"])
         try:
             update = await node(asked)  # Chapter 12's retry, under the derived key
         except SeamError as exc:  # no answer, or refused before it left Claims
@@ -228,6 +231,8 @@ class Compensator:
             detail = f"owed {owed:,.0f}; {residue}" if verdict == "residue" else ""
             return {**ledger, **self.settle(step, key, verdict, forward, seen, detail)}
         if seen["state"] == "rejected":  # the partner's answer: never asked again
+            if orders:
+                orders.stands(forward["idempotency_key"])
             return {**ledger, **self.settle(step, key, "refused", forward, seen,
                                             await self.reason(node, seen))}
         if seen["state"] in TERMINAL:

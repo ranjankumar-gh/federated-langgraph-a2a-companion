@@ -97,6 +97,7 @@ from seamkit.delegation import Verified, data_of
 from seamkit.errors import QuestionClosed, SeamError
 from seamkit.ledger import TERMINAL, state_name
 from seamkit.receipt import NONCE, RECEIPT_URI, ReceiptHalf, answered, digest
+from seamkit.store import EndedStays
 from seamkit.tracing import served
 
 AnyGraph = CompiledStateGraph[Any, Any, Any, Any]
@@ -439,14 +440,23 @@ class KeyedHandler(DefaultRequestHandler):
         if kept and self.now() - kept.at < window:  # a repeat inside the window
             if kept.digest != asked:  # the same key for another request
                 raise InvalidParamsError(message="key reused for a different request")
-            if index in self.opening:  # the first is still being answered
-                await self.opening[index].wait()
-            task = await self.task_store.get(kept.task, context)
-            if not isinstance(task, Task):
+            while True:
+                while index in self.opening:  # an earlier send is still being answered
+                    await self.opening[index].wait()
+                await asyncio.sleep(0)  # the SDK forgets a send that failed one turn late
+                task = await self.task_store.get(kept.task, context)
+                if isinstance(task, Task):
+                    return apply_history_length(task, params.configuration)
+                if index not in self.opening:  # no other repeat got here first
+                    break
+            if self._begun(kept.task):
                 raise InvalidParamsError(message="key names a task no longer held")
-            return apply_history_length(task, params.configuration)
-        opens = context.state["opens"] = str(uuid.uuid4())
-        self.keys[index] = Kept(asked, self.now(), opens)  # kept before any work
+        else:
+            kept = Kept(asked, self.now(), str(uuid.uuid4()))
+        # A key whose task was never begun is sent as if for the first time, under the
+        # same id and in the same window
+        context.state["opens"] = kept.task
+        self.keys[index] = kept  # kept before any work
         self.opening[index] = asyncio.Event()
         try:
             return await self._send(params, context)
@@ -456,6 +466,12 @@ class KeyedHandler(DefaultRequestHandler):
             raise  # after that the key still names the task, whatever became of it
         finally:
             self.opening.pop(index).set()
+
+    def _begun(self, task_id: str) -> bool:
+        """Did any work come of this task? The executor's own log says, whatever the
+        task store has lost; with no such log, it may have."""
+        done = getattr(self.agent_executor, "done", None)
+        return done is None or bool(done(task_id))
 
     async def _send(self, params: SendMessageRequest,
                     context: ServerCallContext) -> Message | Task:
@@ -487,7 +503,8 @@ def a2a_app(card: AgentCard, executor: AgentExecutor,
     ceiling a caller's message carries reaches the run's config as `ceiling`.
     """
     configs, sender = push or (None, None)
-    store = store or InMemoryTaskStore()
+    if store is None:  # the one the executor writes to, or two would disagree
+        store = executor.store if isinstance(executor, GraphExecutor) else EndedStays()
     handler = KeyedHandler(
         agent_executor=executor, task_store=store,
         agent_card=card, push_config_store=configs, push_sender=sender,
@@ -573,7 +590,7 @@ class GraphExecutor(AgentExecutor):
         self.graph, self.name = graph, name
         self.to_input, self.to_artifact = to_input, to_artifact
         self.configure = configure
-        self.own, self.store = own, store or InMemoryTaskStore()
+        self.own, self.store = own, store or EndedStays()
         self.now = now
         self.push: PushNotificationSender | None = None  # rings from the inbox too
         self.waiting: dict[str, Waiting] = {}  # task -> a question for our own people
@@ -602,7 +619,18 @@ class GraphExecutor(AgentExecutor):
         if opens:
             await queue.enqueue_event(new_task_from_user_message(context.message))
         updater = TaskUpdater(queue, context.task_id, context.context_id)
-        await updater.start_work()
+        async with self.turn(f"thread {context.context_id}"):  # one run at a time on it
+            async with self.turn(context.task_id):
+                if await self._closed(context.task_id):  # whatever it says, it is over
+                    raise QuestionClosed(self.name, "the task has ended", context.task_id)
+                ready = await self._take(context, updater, opens)
+            if ready is not None:
+                await self._run(updater, *ready)
+
+    async def _take(self, context: RequestContext, updater: TaskUpdater,
+                    opens: bool) -> tuple[Any, RunnableConfig] | None:
+        """What a message sets going on its task: the graph's input; None for nothing."""
+        assert context.message and context.task_id and context.context_id
         # The caller's contextId is our thread_id. We minted it; the caller records it.
         call = context.call_context
         # Chapter 12: the key the caller sent, from which every onward key is derived
@@ -616,21 +644,26 @@ class GraphExecutor(AgentExecutor):
         if "ceiling" in call.state:  # Chapter 18: the most the caller will pay
             config["configurable"]["ceiling"] = call.state["ceiling"]
         data = data_of(context.message)
-        renewed = context.task_id in self.held
-        if renewed:  # a renewal: resume with the held answer
-            data = self.held.pop(context.task_id)
         head = await self.graph.aget_state(config)
+        asker = self._asker(head, context.task_id)
+        if opens and head.interrupts and asker != context.task_id and (
+                await self._open(asker, call)):  # the thread is that task's until it ends
+            await updater.reject(updater.new_agent_message([new_data_part(
+                {"why": "its conversation waits on another task"})]))
+            return None
         # A new task answers nothing, whatever the context was paused on before it
         paused = () if opens else head.interrupts
-        asker = (head.metadata or {}).get("a2a_task", context.task_id)
+        renewed = context.task_id in self.held
         if paused and asker != context.task_id:
             await updater.failed(updater.new_agent_message([new_data_part(
                 {"error": QuestionClosed.__name__,
                  "detail": "its context went on to another task"})]))
-            return
+            return None
         if paused and not renewed and self._ours(paused[0].value):
-            await self._still_waiting(updater)  # no message answers our own people
-            return
+            return None  # no message answers our own people: the task stays as it reads
+        if renewed:  # a renewal: resume with the held answer
+            data = self.held.pop(context.task_id)
+        await updater.start_work()
         run = Command(resume=data) if paused else self.to_input(data)
         headers = call.state.get("headers", {})
         verified = verified_of(call)
@@ -641,12 +674,9 @@ class GraphExecutor(AgentExecutor):
                               "chain": verified.chain_id if verified else "",
                               "subject": verified.subject if verified else ""})
         if context.task_id in self.undelivered:  # a finished run's renewal: no re-run
-            async with self.turn(context.task_id):
-                if await self._closed(context.task_id):
-                    raise QuestionClosed(self.name, "the task has ended", context.task_id)
-                await self._deliver(updater, self.undelivered.pop(context.task_id), config)
-            return
-        await self._run(updater, run, config)
+            await self._deliver(updater, self.undelivered.pop(context.task_id), config)
+            return None
+        return run, config
 
     async def _run(self, updater: TaskUpdater, run: Any,
                    config: RunnableConfig) -> None:
@@ -700,7 +730,9 @@ class GraphExecutor(AgentExecutor):
         await updater.complete()
 
     def turn(self, task_id: str) -> asyncio.Lock:
-        """One at a time on a task: the end of its run, or a cancel."""
+        """One at a time on a task: a message, an answer, the end of its run, a cancel.
+
+        A run takes its thread's turn too, and always that one first."""
         return self.turns.setdefault(task_id, asyncio.Lock())
 
     def done(self, task_id: str) -> bool:
@@ -717,16 +749,19 @@ class GraphExecutor(AgentExecutor):
         task = await self.store.get(task_id, ServerCallContext())
         return task is not None and state_name(task.status.state) in TERMINAL
 
+    async def _open(self, task_id: str, call: ServerCallContext) -> bool:
+        task = await self.store.get(task_id, call)
+        return task is not None and state_name(task.status.state) not in TERMINAL
+
     def _ours(self, question: Any) -> bool:
         """Is this question addressed to one of the partner's own people?"""
         to = str(question.get("to", "")) if isinstance(question, dict) else ""
         return bool(self.own) and to.startswith(f"{self.own}/")
 
-    async def _still_waiting(self, updater: TaskUpdater) -> None:
-        """Say again who the task waits on: what the caller sent changed nothing."""
-        if held := self.waiting.get(updater.task_id):
-            await updater.start_work(updater.new_agent_message(
-                [new_data_part({"waiting_on": held.to, "since": held.since})]))
+    @staticmethod
+    def _asker(head: Any, task_id: str) -> str:
+        """Whose question the thread is paused on; `task_id` if an old one doesn't say."""
+        return str((head.metadata or {}).get("a2a_task", task_id))
 
     def _stamp(self) -> str:
         at = self.now() if self.now else datetime.now(UTC).timestamp()
@@ -739,22 +774,40 @@ class GraphExecutor(AgentExecutor):
         `holds` is the commit act point: does the chain the task last held still hold?
         If not, the answer is kept and the task asks the caller for a fresh chain.
         """
-        waiting = self.waiting.pop(task_id, None)
-        if waiting is None or await self._closed(task_id):
-            self.close(task_id)
+        waiting = self.waiting.get(task_id)
+        if waiting is None:
             raise QuestionClosed(self.name, "no question is open on this task", task_id)
         updater = TaskUpdater(StoreWriter(self.store, task_id, waiting.context_id,
                                           self.push), task_id, waiting.context_id)
-        why = holds(waiting.config) if holds else "ok"
+        async with self.turn(f"thread {waiting.context_id}"):
+            async with self.turn(task_id):  # the yes, or a cancel: one of them is first
+                if still := self.waiting.get(task_id) is waiting:
+                    self.close(task_id)
+                if not still or await self._closed(task_id):
+                    raise QuestionClosed(self.name, "no question is open on this task",
+                                         task_id)
+                why = await self._use(updater, answer, waiting.config, holds)
+            if why == "ok":
+                await self._run(updater, Command(resume=answer), waiting.config)
+        return why
+
+    async def _use(self, updater: TaskUpdater, answer: Any, config: RunnableConfig,
+                   holds: Callable[[RunnableConfig], str] | None) -> str:
+        """May the answer be used now? "ok", or why not, which the task then says."""
+        head = await self.graph.aget_state(config)
+        if self._asker(head, updater.task_id) != updater.task_id:
+            why = "its context went on to another task"  # a yes, but to another question
+            await updater.failed(updater.new_agent_message(
+                [new_data_part({"error": QuestionClosed.__name__, "detail": why})]))
+            raise QuestionClosed(self.name, why, updater.task_id)
+        why = holds(config) if holds else "ok"
         if why == "revoked":  # final: Chapter 7's rule at the commit act point
             await updater.cancel(updater.new_agent_message(
                 [new_data_part({"why": "delegation revoked"})]))
         elif why != "ok":  # expired: renewable by the same person
-            self.held[task_id] = answer
+            self.held[updater.task_id] = answer
             await updater.requires_auth(updater.new_agent_message(
                 [new_data_part({"needs": "delegation", "why": f"chain {why}"})]))
-        else:
-            await self._run(updater, Command(resume=answer), waiting.config)
         return why
 
     async def cancel(self, context: RequestContext, queue: EventQueue) -> None:

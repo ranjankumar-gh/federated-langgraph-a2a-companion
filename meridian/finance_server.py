@@ -51,6 +51,7 @@ from a2a.types import (
     Artifact,
     Message,
     Role,
+    Task,
     TaskState,
     TaskStatus,
 )
@@ -76,7 +77,7 @@ from seamkit.delegation import Guard, Verified, chain_id, data_of
 from seamkit.errors import DelegationRefused, QuestionClosed, SeamError
 from seamkit.ledger import TERMINAL, question_digest, state_name
 from seamkit.revocation import RevocationSource, checker, still_holds
-from seamkit.store import FileSaver, FileStore, FileTaskStore
+from seamkit.store import EndedStays, FileSaver, FileStore, FileTaskStore
 from seamkit.server import (
     Countersigner,
     GraphExecutor,
@@ -189,10 +190,12 @@ class PaymentsExecutor(GraphExecutor):
     def __init__(self, *args: Any,
                  voids: Callable[[Mapping[str, Any]], dict[str, Any] | str],
                  made: Callable[[str], dict[str, Any] | None],
+                 called_off: Callable[[str], bool],
                  **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.voids = voids
         self.made = made  # task -> the answer its payment gives, or None: none was made
+        self.called_off = called_off  # and nothing may be paid on it any more
 
     async def execute(self, context: RequestContext, queue: EventQueue) -> None:
         message = context.message
@@ -225,7 +228,8 @@ class PaymentsExecutor(GraphExecutor):
             await updater.complete()
 
     def done(self, task_id: str) -> bool:
-        return super().done(task_id) or self.made(task_id) is not None
+        return (super().done(task_id) or self.made(task_id) is not None
+                or self.called_off(task_id))
 
 
 def finance_card(release: str) -> AgentCard:
@@ -296,13 +300,16 @@ class FinancePartner:
         self.memos: dict[str, str] = {}  # claim -> the memo printed on its payment
         self.payments = self._rows("payments")  # number -> payment
         self.paid = list(self.payments.values())  # each one, with who approved it
+        ended = self._rows("ended")  # task -> how it ended, whatever a backup says
+        self.tasks = (FileTaskStore(self.store, ended=ended) if self.store
+                      else EndedStays(ended))
         self.executor = PaymentsExecutor(
             self.graph, "payments",
             to_input=self._received,
             to_artifact=self._paid,
-            store=FileTaskStore(self.store) if self.store else None,
+            store=self.tasks,
             own="finance" if self.addressed else "", now=self.now, voids=self._void,
-            made=self._made)
+            made=self._made, called_off=self._called_off)
         # One push config store across releases, like the task store; the inbox rings
         # through the same sender, because a write from outside a request pushes nothing
         self.pushing = push_sender(self.push, PUSH_ADDRESSES) if self.push else None
@@ -332,8 +339,7 @@ class FinancePartner:
         paid nothing, and say so. A task that waits on a person or on its caller is
         left as it is, because its question and its checkpoint were both kept.
         """
-        tasks = cast(FileTaskStore, self.executor.store)
-        for owner, held in tasks.owners().items():
+        for owner, held in self.tasks.owners().items():
             for task_id, task in held.items():
                 state = state_name(task.status.state)
                 made = self._made(task_id)
@@ -341,21 +347,26 @@ class FinancePartner:
                         task_id in self.executor.waiting
                         or state in ("input-required", "auth-required")):
                     continue
-                status = TaskStatus(state=TaskState.TASK_STATE_COMPLETED)
-                if made:
-                    task.artifacts.append(Artifact(artifact_id=str(uuid.uuid4()),
-                                                   name="payments",
-                                                   parts=[new_data_part(made)]))
-                else:
-                    status = TaskStatus(state=TaskState.TASK_STATE_FAILED, message=Message(
-                        message_id=str(uuid.uuid4()), role=Role.ROLE_AGENT,
-                        task_id=task_id, context_id=task.context_id,
-                        parts=[new_data_part({"error": "Interrupted", "detail":
-                                              "Finance restarted before the payment"})]))
-                status.timestamp.FromDatetime(datetime.fromtimestamp(self.now(), UTC))
-                task.status.CopyFrom(status)
-                tasks.keep(owner, task_id)
-                self.executor.close(task_id)
+                self._end(owner, task, "failed", {
+                    "error": "Interrupted",
+                    "detail": "Finance restarted before the payment"})
+
+    def _end(self, owner: str, task: Task, state: str, said: dict[str, Any]) -> None:
+        """Write a task's ending outside any run: paid if the log says so, or `state`."""
+        if made := self._made(task.id):
+            task.artifacts.append(Artifact(artifact_id=str(uuid.uuid4()),
+                                           name="payments", parts=[new_data_part(made)]))
+            status = TaskStatus(state=TaskState.TASK_STATE_COMPLETED)
+        else:
+            status = TaskStatus(
+                state=f"TASK_STATE_{state.upper()}", message=Message(
+                    message_id=str(uuid.uuid4()), role=Role.ROLE_AGENT, task_id=task.id,
+                    context_id=task.context_id, parts=[new_data_part(said)]))
+        status.timestamp.FromDatetime(datetime.fromtimestamp(self.now(), UTC))
+        task.status.CopyFrom(status)
+        self.tasks.keep(owner, task.id)
+        self.tasks.log(task)
+        self.executor.close(task.id)
 
     def ship(self, release: str) -> None:
         """Deploy a release's card. Open tasks keep running on the same graph and store,
@@ -378,10 +389,12 @@ class FinancePartner:
                       dict(self.executor.waiting))
 
     def restore(self, backup: "Backup") -> None:
-        """Restore from backup. The records go back; payments already made do not, and
-        neither do their keys: a repeat of one is refused, because its task is lost."""
+        """Restore from backup. The records go back; payments already made do not, nor
+        does a task that has ended since: it reads as it ended. A key spent since on a
+        payment, or on a task called off, stays spent: a repeat is refused, because its
+        task is lost."""
         spent = {index: kept for index, kept in self.keys.items()
-                 if self._made(kept.task)}
+                 if self._made(kept.task) or self._called_off(kept.task)}
         held = self._held_tasks()
         held.clear()
         held.update(copy.deepcopy(backup.tasks))
@@ -397,12 +410,21 @@ class FinancePartner:
         for kept_in_file in (saver, self.executor.store):
             if isinstance(kept_in_file, FileSaver | FileTaskStore):
                 kept_in_file.rewrite()
+        for owner, tasks in self.tasks.owners().items():
+            for task_id, task in tasks.items():
+                ended = self.tasks.ended.get(task_id)
+                if ended and state_name(task.status.state) not in TERMINAL:
+                    self._end(owner, task, ended, {
+                        "why": f"{ended} after the backup Finance was restored from"})
 
     def _held_tasks(self) -> dict[str, Any]:
         """The in-memory store's own dict: what a database restore would put back."""
         store = cast(InMemoryTaskStore, self.executor.store)
         tasks = cast(dict[str, Any], store._impl.tasks)  # the SDK keeps no handle
         return tasks
+
+    def _called_off(self, task_id: str) -> bool:
+        return self.tasks.ended.get(task_id) == "canceled"
 
     def _made(self, task_id: str) -> dict[str, Any] | None:
         """What the payments log says one task paid: the bank's word, not the task's."""

@@ -13,25 +13,29 @@ clients when it stops, so a cold start fetches every partner card once, not per 
 """
 
 from collections.abc import AsyncIterator, Mapping
-from contextlib import asynccontextmanager
-from dataclasses import dataclass, replace
+from contextlib import asynccontextmanager, nullcontext
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from a2a.server.context import ServerCallContext
-from a2a.server.tasks import InMemoryTaskStore
 from a2a.types import AgentCard
 from langgraph.checkpoint.memory import InMemorySaver
 from starlette.applications import Starlette
 from starlette.types import ASGIApp
 
 from meridian.federated import build_a2a_graph, connect_partners
-from meridian.identity import CLAIMS_ISSUER, MeridianIssuer, Session
-from seamkit.delegation import decode, encode
+from meridian.identity import (
+    CLAIMS_ISSUER,
+    MeridianIssuer,
+    Session,
+    root_of,
+    root_row,
+)
 from seamkit.jobs import OrderBook
 from seamkit.remote import PartnerConnection
 from seamkit.server import GraphExecutor, a2a_app, agent_card
-from seamkit.store import FileSaver, FileStore, FileTaskStore
+from seamkit.store import EndedStays, FileSaver, FileStore, FileTaskStore
 
 CLAIMS_URL = "http://claims.meridian.test/"
 
@@ -61,9 +65,10 @@ def claims_agent(connections: Mapping[str, PartnerConnection],
     """`store` keeps the threads, the tasks and the orders in a file. Without one they
     are gone with the process, which is for tests."""
     graph = build_a2a_graph(connections, FileSaver(store) if store else InMemorySaver(),
-                            issuer=issuer, orders=OrderBook(store.rows("orders"))
+                            issuer=issuer, orders=OrderBook(
+                                store.rows("orders"), store.rows("undone"))
                             if store else None)
-    tasks = FileTaskStore(store) if store else InMemoryTaskStore()
+    tasks = FileTaskStore(store) if store else EndedStays()
     executor = GraphExecutor(graph, "claim_decision", to_input=dict,
                              to_artifact=claim_artifact, configure=session_of,
                              store=tasks)
@@ -73,7 +78,8 @@ def claims_agent(connections: Mapping[str, PartnerConnection],
 
 
 def claims_app(partner_apps: Mapping[str, tuple[str, ASGIApp]],
-               data: Path | None = None) -> Starlette:
+               data: Path | None = None,
+               issuer: MeridianIssuer = CLAIMS_ISSUER) -> Starlette:
     """The deployable shape: partners connect in the lifespan, once per process.
 
     `data` is the file Claims keeps its state in. A deployment that pays money names
@@ -84,18 +90,20 @@ def claims_app(partner_apps: Mapping[str, tuple[str, ASGIApp]],
     @asynccontextmanager
     async def lifespan(app: Starlette) -> AsyncIterator[None]:
         store = FileStore(data) if data else None
-        issuer = CLAIMS_ISSUER
-        if store:  # the roots it issued, so an open task's chain is still known here
-            issuer = replace(CLAIMS_ISSUER, _roots={}, _undo={}, issued=store.rows(
-                "issued", lambda v: decode(v)[0], lambda link: encode((link,))))
-        connections = await connect_partners(partner_apps, issuer=issuer)
-        holder["agent"] = claims_agent(connections, store, issuer)
-        app.mount("/", holder["agent"].app)
+        # The roots it issued, so that an open task's chain is known after a restart
+        known = (issuer.recording(store.rows("issued", root_of, root_row)) if store
+                 else nullcontext())
         try:
-            yield
+            with known:
+                connections = await connect_partners(partner_apps, issuer=issuer)
+                holder["agent"] = claims_agent(connections, store, issuer)
+                app.mount("/", holder["agent"].app)
+                try:
+                    yield
+                finally:
+                    for conn in connections.values():
+                        await conn.client.close()
         finally:
-            for conn in connections.values():
-                await conn.client.close()
             if store:
                 store.close()
 

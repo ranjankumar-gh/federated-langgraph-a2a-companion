@@ -505,7 +505,7 @@ class Guard:
                     named, verified):
                 return verified
             raise DelegationRevoked(self.me, why)
-        if for_a_cancel(verified.scope):  # also before the list says she is revoked
+        if for_a_cancel(verified.chain[0]):  # whatever the links below it say
             if method != "CancelTask":
                 raise DelegationRefused(self.me, "this chain is for a cancel alone")
             if not self._cancels_own_task(named, verified):
