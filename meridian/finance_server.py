@@ -33,7 +33,7 @@ from typing import Any, TypedDict, cast
 
 import httpx
 
-from a2a.helpers import get_data_parts, new_data_part, new_task_from_user_message
+from a2a.helpers import new_data_part, new_task_from_user_message
 from a2a.server.agent_execution import RequestContext
 from a2a.server.events import EventQueue
 from a2a.server.tasks import InMemoryTaskStore, TaskUpdater
@@ -55,7 +55,7 @@ from meridian.identity import (
 from seamkit.approval import decode_approval, refuse_approval
 from seamkit.cards import card_digest
 from seamkit.contract import Field, SeamTerms, SkillTerms, publish
-from seamkit.delegation import Guard, Verified, chain_id
+from seamkit.delegation import Guard, Verified, chain_id, data_of
 from seamkit.errors import SeamError
 from seamkit.ledger import question_digest
 from seamkit.revocation import RevocationSource, checker, still_holds
@@ -124,6 +124,9 @@ TERMS = {"2026.10": FINANCE_TERMS, "2026.11": FINANCE_TERMS_2026_11,
 TWO_PARTY = frozenset({"2026.12", "2026.12.1", "2026.13", "2026.14", "2026.15"})
 TWO_PARTY_OVER = 2_500.0
 
+# Where Finance may ring about a payment (v1.1): Claims' receiver, and nowhere else.
+PUSH_ADDRESSES = {"meridian": ("http://claims.example.test/push",)}
+
 
 @dataclass(frozen=True)
 class Backup:
@@ -167,7 +170,7 @@ class PaymentsExecutor(GraphExecutor):
         assert context.task_id and context.context_id
         await queue.enqueue_event(new_task_from_user_message(message))
         updater = TaskUpdater(queue, context.task_id, context.context_id)
-        answer = self.voids(get_data_parts(message.parts)[0])
+        answer = self.voids(data_of(message))
         if isinstance(answer, str):  # refused: the reason is the answer
             await updater.reject(updater.new_agent_message(
                 [new_data_part({"why": answer})]))
@@ -230,11 +233,13 @@ class FinancePartner:
             own="finance" if self.addressed else "", now=self.now, voids=self._void)
         # One push config store across releases, like the task store; the inbox rings
         # through the same sender, because a write from outside a request pushes nothing
-        self.pushing = push_sender(self.push) if self.push else None
+        self.pushing = push_sender(self.push, PUSH_ADDRESSES) if self.push else None
         self.executor.push = self.pushing[1] if self.pushing else None
         # The guard's task bindings outlive any one release's app.
         self.bound: dict[str, tuple[str, str]] = {}
         self.holders: dict[str, str] = {}
+        self.orders: dict[str, str] = {}
+        self.contexts: dict[str, tuple[str, str, str]] = {}
         self.keys: Keys = {}  # Chapter 12: the key index, kept like the task store
         self.ship(self.release)
 
@@ -247,7 +252,8 @@ class FinancePartner:
                         countersign=self.countersigner)
         self.guard = Guard(inner, "finance", MERIDIAN_TRUSTS, now=self.now,
                            revoked=checker(self.sources), tasks=self.bound,
-                           holders=self.holders)
+                           holders=self.holders, orders=self.orders,
+                           contexts=self.contexts)
         self.app: ASGIApp = self.guard
 
     def backup(self) -> "Backup":

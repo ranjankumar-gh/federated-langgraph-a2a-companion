@@ -39,6 +39,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from seamkit.cards import card_digest, sign_card
 from seamkit.contract import SeamTerms, terms_of, violations
+from seamkit.delegation import data_of
 from seamkit.push import TOKEN_HEADER
 from seamkit.server import (
     Countersigner,
@@ -123,7 +124,7 @@ class StubExecutor(AgentExecutor):
             await queue.enqueue_event(new_task_from_user_message(context.message))
         updater = TaskUpdater(queue, context.task_id, context.context_id)
         skill = skill_of(context.message)
-        request = get_data_parts(context.message.parts)[0]
+        request = data_of(context.message)
         self.received.append({"skill": skill, "request": request,
                               "task_id": context.task_id})
         fault = self.script.match(skill, request, EXECUTOR)
@@ -256,7 +257,7 @@ class StubPartner:
         self.executor = StubExecutor([*self.recording.exchanges, *self.scripted],
                                      self.script)
         self.store = InMemoryTaskStore()
-        pushes = push_sender(self.push) if self.push else None
+        pushes = push_sender(self.push, None) if self.push else None
         self.configs: InMemoryPushNotificationConfigStore | None = None
         self.sender: PushNotificationSender | None = None
         if pushes:

@@ -40,7 +40,7 @@ from dataclasses import dataclass, field, replace
 from datetime import date
 from typing import Any
 
-from a2a.helpers import get_data_parts, new_data_part, new_task_from_user_message
+from a2a.helpers import new_data_part, new_task_from_user_message
 from a2a.server.agent_execution import AgentExecutor, RequestContext
 from a2a.server.events import EventQueue
 from a2a.server.tasks import InMemoryTaskStore
@@ -54,7 +54,7 @@ from meridian.identity import MERIDIAN, revocation_sources
 from meridian.incident import introspect
 from seamkit.contract import Field, SeamTerms, SkillTerms, publish, revised
 from seamkit.costs import Charge
-from seamkit.delegation import Guard, Trust, Verified, peer_of
+from seamkit.delegation import Guard, Trust, Verified, data_of, peer_of
 from seamkit.evidence import Witness, witness_head
 from seamkit.cards import jwk, sign_card
 from seamkit.revocation import ActPoint, RevocationSource, checker, still_holds
@@ -169,6 +169,10 @@ AGREEMENTS = {"meridian": {"estimate_repair", "estimate_history", "book_repair",
                           "cancel_booking"},
               "insurer-b": {"estimate_repair", "estimate_history"}}
 
+# Where each insurer agreed to be rung about its tasks (v1.1). Northgate posts nowhere
+# else, whatever a push config says. Real ones are HTTPS.
+PUSH_ADDRESSES = {"meridian": ("http://claims.example.test/push",)}
+
 # Repairs booked on Northgate's network: which shop has the car, and which parts.
 BOOKINGS: dict[str, dict[str, tuple[str, list[str]]]] = {
     "meridian": {"CLM-1001": ("SHOP-3", ["bumper", "door"]),
@@ -277,7 +281,7 @@ class NorthgateExecutor(AgentExecutor):
         if context.task_id in self.pending:  # a renewal: the resume act point
             await self._commit(updater, context.task_id, caller, ActPoint.RESUME)
             return
-        request = get_data_parts(context.message.parts)[0]
+        request = data_of(context.message)
         skill = str(context.message.metadata["skill"])
         self.keys.setdefault(context.task_id, context.message.message_id)
         tenant = self._tenant(caller, request)
@@ -533,7 +537,8 @@ class NorthgatePartner:
         inner = a2a_app(self.card, self.executor, [
             key_set_route(KEY_SET_PATH,
                           {NORTHGATE_KID: NORTHGATE_SIGNING_KEY.public_key()})],
-            push=push_sender(self.push) if self.push else None, now=self.now,
+            push=push_sender(self.push, PUSH_ADDRESSES) if self.push else None,
+            now=self.now,
             countersign=signs)
         self.handler = inner.state.handler
         self.guard = Guard(inner, "northgate", TRUSTS, now=self.now,

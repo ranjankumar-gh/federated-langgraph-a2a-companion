@@ -86,6 +86,14 @@ class DelegationRevoked(DelegationRefused):
     """
 
 
+class RevocationsLost(SeamError):
+    """The issuer's saved revocations are missing or can't be read, so it doesn't start.
+
+    A list signed without them would bring every revoked chain back (v1.1). `seam` is
+    the file.
+    """
+
+
 class UntrustedEgress(SeamError):
     """A send would carry partner text, or a data class the receiving owner may not hold.
 

@@ -24,6 +24,7 @@ from starlette.applications import Starlette
 from starlette.types import ASGIApp
 
 from meridian.federated import build_a2a_graph, connect_partners
+from meridian.identity import Session
 from seamkit.remote import PartnerConnection
 from seamkit.server import GraphExecutor, a2a_app, agent_card
 
@@ -45,7 +46,8 @@ class ClaimsAgent:
 def session_of(call: ServerCallContext) -> dict[str, Any]:
     """The adjuster's session, from the portal's bearer token, for the run's config."""
     headers: dict[str, str] = call.state.get("headers", {})
-    return {"session": headers.get("authorization", "").removeprefix("Bearer ")}
+    token = headers.get("authorization", "").removeprefix("Bearer ")
+    return {"session": Session(token)} if token else {}
 
 
 def claims_agent(connections: Mapping[str, PartnerConnection]) -> ClaimsAgent:

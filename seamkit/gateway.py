@@ -267,7 +267,8 @@ class Gateway:
         """
         serves, rt = self.config.serves, self.runtime
         assert serves is not None, f"{self.config.owner} serves no skill"
-        guarded = {k: kept.pop(k) for k in ("tasks", "holders") if k in kept}
+        guarded = {k: kept.pop(k) for k in ("tasks", "holders", "orders", "contexts")
+                   if k in kept}
         signs = (Countersigner(rt.key, rt.kid, rt.now) if serves.countersigns
                  else None)
         inner = a2a_app(card, executor, extra, now=rt.now, countersign=signs,

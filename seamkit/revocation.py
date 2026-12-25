@@ -20,9 +20,11 @@ import base64
 import binascii
 import json
 import logging
+import os
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from enum import StrEnum
+from pathlib import Path
 from typing import Any, Literal
 
 from cryptography.exceptions import InvalidSignature
@@ -32,7 +34,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 )
 
 from seamkit.delegation import Chain, RevocationCheck, Verified, chain_id
-from seamkit.errors import DelegationRefused, DelegationRevoked
+from seamkit.errors import DelegationRefused, DelegationRevoked, RevocationsLost
 
 logger = logging.getLogger("seamkit.revocation")
 
@@ -83,6 +85,60 @@ def list_signed_by(rl: RevocationList, key: Ed25519PublicKey) -> bool:
     except (InvalidSignature, ValueError, binascii.Error):
         return False
     return True
+
+
+# What an issuer keeps -----------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Kept:
+    """What an issuer must still know after a restart (v1.1)."""
+
+    serial: int = 0  # the last list signed: partners never go back to a lower one
+    subjects: Mapping[str, float] = field(default_factory=dict)  # as on the list
+    sessions: frozenset[str] = frozenset()  # hashes of the sessions a revocation ended
+
+
+@dataclass(frozen=True)
+class RevocationFile:
+    """An issuer's revocations on disk, written before the list that states them.
+
+    One issuer process owns a file. It is replaced whole, so a crash leaves the old one
+    or the new one. A file that is missing or damaged stops the issuer from starting:
+    "nothing revoked" is the one thing it may never be taken to say.
+    """
+
+    path: Path
+
+    @classmethod
+    def create(cls, path: Path) -> "RevocationFile":
+        """The first start only: an empty file, and never in the place of another."""
+        made = cls(path)
+        if path.exists():
+            raise RevocationsLost(str(path), "there are revocations here already")
+        made.save(Kept())
+        return made
+
+    def load(self) -> Kept:
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            serial, subjects, sessions = raw["serial"], raw["subjects"], raw["sessions"]
+            if not isinstance(serial, int) or not isinstance(sessions, list):
+                raise TypeError("a serial is a number, and sessions are a list")
+            return Kept(serial, {str(who): float(cut) for who, cut in subjects.items()},
+                        frozenset(str(session) for session in sessions))
+        except FileNotFoundError as exc:
+            raise RevocationsLost(str(self.path), "no revocations are kept here") from exc
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise RevocationsLost(str(self.path), f"cannot be read: {exc}") from exc
+
+    def save(self, kept: Kept) -> None:
+        beside = self.path.with_name(self.path.name + ".new")
+        with beside.open("w", encoding="utf-8") as out:
+            json.dump({"serial": kept.serial, "subjects": dict(kept.subjects),
+                       "sessions": sorted(kept.sessions)}, out)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(beside, self.path)
 
 
 # A partner's copy ---------------------------------------------------------------------

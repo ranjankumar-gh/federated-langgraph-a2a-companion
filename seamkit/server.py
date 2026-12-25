@@ -26,16 +26,21 @@ import hashlib
 import json
 import time
 
-from collections.abc import Callable, Mapping, MutableMapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Mapping, MutableMapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
+from urllib.parse import unquote, urlsplit
 
 import httpx
 from a2a.server.context import ServerCallContext
 
 from a2a.helpers import get_data_parts, new_data_part, new_task_from_user_message
-from a2a.server.agent_execution import AgentExecutor, RequestContext
+from a2a.server.agent_execution import (
+    AgentExecutor,
+    RequestContext,
+    SimpleRequestContextBuilder,
+)
 from a2a.server.events import Event, EventQueue
 from a2a.server.request_handlers import DefaultRequestHandler
 from a2a.server.routes import create_agent_card_routes, create_jsonrpc_routes
@@ -55,10 +60,14 @@ from a2a.types import (
     AgentInterface,
     AgentSkill,
     GetTaskRequest,
+    ListTasksRequest,
+    ListTasksResponse,
     Message,
     SendMessageRequest,
     Task,
     TaskArtifactUpdateEvent,
+    TaskPushNotificationConfig,
+    TaskStatus,
     TaskStatusUpdateEvent,
 )
 from a2a.utils.errors import InvalidParamsError
@@ -78,7 +87,7 @@ from starlette.routing import BaseRoute, Route
 
 from seamkit.contract import terms_of
 from seamkit.costs import Meter, ceiling_of
-from seamkit.delegation import Verified
+from seamkit.delegation import Verified, data_of
 from seamkit.errors import SeamError
 from seamkit.ledger import state_name
 from seamkit.receipt import NONCE, RECEIPT_URI, ReceiptHalf, answered, digest
@@ -125,11 +134,60 @@ def agent_card(name: str, url: str, release: str, skills: Mapping[str, str],
     )
 
 
-def push_sender(http: httpx.AsyncClient) -> tuple[
-        InMemoryPushNotificationConfigStore, PushNotificationSender]:
-    """The SDK's push config store and sender: one POST per event, no retry."""
-    configs = InMemoryPushNotificationConfigStore()
-    return configs, BasePushNotificationSender(http, configs)
+def under(url: str, agreed: str) -> bool:
+    """Whether `url` is the agreed address or a path below it, and nothing cleverer: the
+    same scheme, host and port, and no path that could climb back out of it."""
+    try:
+        asked, base = urlsplit(url), urlsplit(agreed)
+    except ValueError:
+        return False
+    path = unquote(asked.path)
+    root = base.path.rstrip("/")
+    return ((asked.scheme, asked.netloc) == (base.scheme, base.netloc)
+            and (asked.path == root or asked.path.startswith(root + "/"))
+            and "\\" not in path and not {".", ".."} & set(path.split("/")))
+
+
+class AgreedAddresses(InMemoryPushNotificationConfigStore):
+    """A push config store that takes only addresses agreed with the task's customer.
+
+    A partner that posts to any address it is handed can be sent anywhere, its own
+    network included. So the addresses are settled beforehand, like the issuer it pins.
+    The check sits in the store because every way to leave an address ends here.
+    """
+
+    def __init__(self, agreed: Mapping[str, Sequence[str]]) -> None:
+        super().__init__()
+        self.agreed = agreed
+
+    async def set_info(self, task_id: str,
+                       notification_config: TaskPushNotificationConfig,
+                       context: ServerCallContext) -> TaskPushNotificationConfig:
+        verified = verified_of(context)
+        tenant = verified.tenant if verified else ""
+        url = notification_config.url
+        if not any(under(url, agreed) for agreed in self.agreed.get(tenant, ())):
+            raise InvalidParamsError(message="the push address is not one agreed with "
+                                             f"{tenant or 'an unknown caller'}")
+        return await super().set_info(task_id, notification_config, context)
+
+    async def rings(self, url: str) -> bool:
+        """The same question when it is rung: an agreement may have ended meanwhile."""
+        return any(under(url, a) for held in self.agreed.values() for a in held)
+
+
+def push_sender(http: httpx.AsyncClient, agreed: Mapping[str, Sequence[str]] | None,
+                ) -> tuple[InMemoryPushNotificationConfigStore, PushNotificationSender]:
+    """The SDK's push config store and sender: one POST per event, no retry.
+
+    `agreed` names, per customer, the addresses that may be rung (v1.1). None takes any
+    address, and is for a stub alone, which has no customers to tell apart.
+    """
+    if agreed is None:
+        configs = InMemoryPushNotificationConfigStore()
+        return configs, BasePushNotificationSender(http, configs)
+    kept = AgreedAddresses(agreed)
+    return kept, BasePushNotificationSender(http, kept, push_url_validator=kept.rings)
 
 
 @dataclass
@@ -156,9 +214,44 @@ def request_digest(message: Message) -> str:
 
 
 def caller_of(call: ServerCallContext) -> str:
-    """Who sent the call: the workload that holds the verified chain, else the user."""
+    """Who sent the call: the customer and workload that hold the verified chain, else
+    the user. A key is its customer's own: two companies may each have a "claims"."""
     verified = verified_of(call)
-    return verified.path[-1] if verified else call.user.user_name
+    return verified.holder if verified else call.user.user_name
+
+
+def bare(task: Task) -> Task:
+    """A task without anything it says: that it is there, its state, and the key and
+    skill of the message that opened it, which is how a lost send is looked up."""
+    said = Task(id=task.id, context_id=task.context_id,
+                status=TaskStatus(state=task.status.state))
+    if task.status.HasField("timestamp"):
+        said.status.timestamp.CopyFrom(task.status.timestamp)
+    if task.history:
+        first = task.history[0]
+        opened = said.history.add(message_id=first.message_id, role=first.role)
+        if "skill" in first.metadata:
+            opened.metadata["skill"] = first.metadata["skill"]
+    return said
+
+
+class OwnedFromTheStart(SimpleRequestContextBuilder):
+    """Tells the guard in front which task a send opened, before the executor runs."""
+
+    async def build(self, context: ServerCallContext,
+                    params: SendMessageRequest | None = None,
+                    task_id: str | None = None, context_id: str | None = None,
+                    task: Task | None = None) -> RequestContext:
+        if task_id and not context_id and self._task_store:
+            # A2A 1.0.1, 3.4.3: a follow-up may leave its context out, and it is the
+            # task's own. The SDK (1.2.2) would make up a new one.
+            opened = task or await self._task_store.get(task_id, context)
+            context_id = opened.context_id if opened else None
+        made = await super().build(context, params, task_id, context_id, task)
+        verified = verified_of(context)
+        if verified and verified.opens and made.task_id and made.context_id:
+            verified.opens(made.task_id, made.context_id)
+        return made
 
 
 def key_windows(card: AgentCard) -> dict[str, int]:
@@ -199,9 +292,7 @@ class Countersigner:
         nonce = str(message.metadata[NONCE]) if NONCE in message.metadata else ""
         if not nonce:  # a caller that asks for no receipt gets none
             return None
-        data: dict[str, Any] = {}
-        for part in get_data_parts(message.parts):
-            data.update(part)
+        data = data_of(message)
         return Arrived(skill_of(message), nonce, digest(data, nonce),
                        tuple(sorted(data)))
 
@@ -245,6 +336,7 @@ class KeyedHandler(DefaultRequestHandler):
     async def on_message_send(self, params: SendMessageRequest,
                               context: ServerCallContext) -> Message | Task:
         message = params.message
+        data_of(message)  # one data part, or refused before anything reads it (v1.1)
         signer = self.countersigner
         arrived = signer.received(message) if signer else None  # before the executor
         if (ceiling := ceiling_of(message)) is not None:  # Chapter 18: for the run
@@ -262,6 +354,13 @@ class KeyedHandler(DefaultRequestHandler):
             signer.arrived[result.id] = arrived
         return signer.stamp(result)
 
+    async def on_message_send_stream(  # the card turns streaming off; one part, if on
+            self, params: SendMessageRequest,
+            context: ServerCallContext) -> AsyncGenerator[Event, None]:
+        data_of(params.message)
+        async for event in super().on_message_send_stream(params, context):
+            yield event
+
     async def on_get_task(self, params: GetTaskRequest,
                           context: ServerCallContext) -> Task | None:
         task: Task | None = await super().on_get_task(params, context)
@@ -270,6 +369,28 @@ class KeyedHandler(DefaultRequestHandler):
         if task is None or self.countersigner is None:
             return task
         return self.countersigner.stamp(task)
+
+    async def on_list_tasks(self, params: ListTasksRequest,
+                            context: ServerCallContext) -> ListTasksResponse:
+        """Behind a guard, only what the caller's chain sees (v1.1): the SDK pages and
+        trims a store that holds nothing else, so no count or cursor says more."""
+        verified = verified_of(context)
+        if verified is None:  # no guard in front: nobody to tell the tasks apart by
+            return cast(ListTasksResponse, await super().on_list_tasks(params, context))
+        if verified.sees is None:
+            raise InvalidParamsError(message="no guard says which tasks are the caller's")
+        own, token = InMemoryTaskStore(), ""
+        while True:
+            page = await self.task_store.list(
+                ListTasksRequest(page_size=100, page_token=token), context)
+            for task in page.tasks:
+                if seen := verified.sees(task.id):
+                    await own.save(task if seen == "all" else bare(task), context)
+            if not (token := page.next_page_token):
+                break
+        lister = DefaultRequestHandler(agent_executor=self.agent_executor, task_store=own,
+                                       agent_card=self._agent_card)
+        return cast(ListTasksResponse, await lister.on_list_tasks(params, context))
 
     async def _keyed(self, params: SendMessageRequest,
                      context: ServerCallContext) -> Message | Task:
@@ -327,9 +448,11 @@ def a2a_app(card: AgentCard, executor: AgentExecutor,
     ceiling a caller's message carries reaches the run's config as `ceiling`.
     """
     configs, sender = push or (None, None)
+    store = store or InMemoryTaskStore()
     handler = KeyedHandler(
-        agent_executor=executor, task_store=store or InMemoryTaskStore(),
+        agent_executor=executor, task_store=store,
         agent_card=card, push_config_store=configs, push_sender=sender,
+        request_context_builder=OwnedFromTheStart(task_store=store),
         windows=key_windows(card), keys={} if keys is None else keys, now=now)
     handler.countersigner = countersign
     handler.meter = meter
@@ -396,6 +519,8 @@ class GraphExecutor(AgentExecutor):
 
     `own` is the partner's owner name: a question addressed to "own/..." never
     crosses (Chapter 10). Empty keeps Chapter 3's mapping, where every interrupt does.
+    `holds` is the commit act point (Chapter 7): asked before a result leaves whether
+    the chain it was made under still holds. None asks nothing.
     """
 
     def __init__(self, graph: AnyGraph, name: str,
@@ -404,7 +529,8 @@ class GraphExecutor(AgentExecutor):
                  configure: Callable[[ServerCallContext], dict[str, Any]] = (
                      delegation_config),
                  own: str = "", store: TaskStore | None = None,
-                 now: Callable[[], float] | None = None) -> None:
+                 now: Callable[[], float] | None = None,
+                 holds: Callable[[RunnableConfig], str] | None = None) -> None:
         self.graph, self.name = graph, name
         self.to_input, self.to_artifact = to_input, to_artifact
         self.configure = configure
@@ -413,6 +539,8 @@ class GraphExecutor(AgentExecutor):
         self.push: PushNotificationSender | None = None  # rings from the inbox too
         self.waiting: dict[str, Waiting] = {}  # task -> a question for our own people
         self.held: dict[str, Any] = {}  # task -> an answer waiting on a fresh chain
+        self.holds = holds
+        self.done: dict[str, dict[str, Any]] = {}  # task -> a result waiting on one too
         # The partner's own log of what it was asked: one entry per execution.
         self.received: list[dict[str, Any]] = []
         # Task ids whose execution has ended, finished or paused for an answer.
@@ -440,7 +568,7 @@ class GraphExecutor(AgentExecutor):
                                                    **self.configure(call)}}
         if "ceiling" in call.state:  # Chapter 18: the most the caller will pay
             config["configurable"]["ceiling"] = call.state["ceiling"]
-        data = get_data_parts(context.message.parts)[0]
+        data = data_of(context.message)
         if context.task_id in self.held:  # a renewal: resume with the held answer
             data = self.held.pop(context.task_id)
         paused = (await self.graph.aget_state(config)).interrupts
@@ -453,6 +581,9 @@ class GraphExecutor(AgentExecutor):
                               "credential": headers.get("authorization", ""),
                               "chain": verified.chain_id if verified else "",
                               "subject": verified.subject if verified else ""})
+        if context.task_id in self.done:  # a renewal of a finished run: nothing re-runs
+            await self._deliver(updater, self.done.pop(context.task_id), config)
+            return
         await self._run(updater, run, config)
 
     async def _run(self, updater: TaskUpdater, run: Any,
@@ -475,6 +606,21 @@ class GraphExecutor(AgentExecutor):
                 return
             await updater.requires_input(updater.new_agent_message(  # the caller's
                 [new_data_part(question)]))
+            return
+        await self._deliver(updater, out, config)
+
+    async def _deliver(self, updater: TaskUpdater, out: dict[str, Any],
+                       config: RunnableConfig) -> None:
+        """The run is over and its result is about to leave: the commit act point."""
+        why = self.holds(config) if self.holds else "ok"
+        if why == "revoked":  # final: the result stays here, and nothing renews it
+            await updater.cancel(updater.new_agent_message(
+                [new_data_part({"why": "delegation revoked"})]))
+            return
+        if why != "ok":  # run out, or a list too old to check: kept for a fresh chain
+            self.done[updater.task_id] = out
+            await updater.requires_auth(updater.new_agent_message(
+                [new_data_part({"needs": "delegation", "why": f"chain {why}"})]))
             return
         await updater.add_artifact([new_data_part(self.to_artifact(out))],
                                    name=self.name)
@@ -508,4 +654,5 @@ class GraphExecutor(AgentExecutor):
 
     async def cancel(self, context: RequestContext, queue: EventQueue) -> None:
         assert context.task_id and context.context_id
+        self.done.pop(context.task_id, None)
         await TaskUpdater(queue, context.task_id, context.context_id).cancel()

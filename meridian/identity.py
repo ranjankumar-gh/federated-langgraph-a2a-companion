@@ -14,6 +14,7 @@ adjuster does not take it with her, and it grants the compensating skills and no
 else. Every link Claims mints under it names the one task it undoes.
 """
 
+import hashlib
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -21,10 +22,21 @@ from dataclasses import dataclass, field
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from seamkit.approval import Approval, sign_approval
-from seamkit.delegation import Chain, Grant, Link, Trust, chain_id, run_value, sign
+from seamkit.delegation import (
+    CANCEL,
+    Chain,
+    Grant,
+    Link,
+    Trust,
+    chain_id,
+    run_value,
+    sign,
+)
 from seamkit.errors import DelegationRefused
 from seamkit.revocation import (
+    Kept,
     ListUnavailable,
+    RevocationFile,
     RevocationList,
     RevocationSource,
     revoked,
@@ -43,27 +55,51 @@ KEYS: dict[str, Ed25519PrivateKey] = {
 MERIDIAN = Trust("meridian", ISSUER, {o: k.public_key() for o, k in KEYS.items()})
 MERIDIAN_TRUSTS: Mapping[str, Trust] = {ISSUER: MERIDIAN}
 
-ADJUSTER_SESSION = "session-adj-117"
+
+@dataclass(frozen=True, eq=False)
+class Session:
+    """Whose run it is: a bearer token, in the one form a run's config may carry (v1.1).
+
+    LangGraph copies every plain string of a run's `configurable` into the metadata of
+    its checkpoints, and no object. So the token travels in one. It equals its token, to
+    be looked up by, and it doesn't show it to a log that prints the config; `str` gives
+    it up, for the Authorization header.
+    """
+
+    token: str = field(repr=False)
+
+    def __str__(self) -> str:
+        return self.token
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, Session | str) and str(self) == str(other)
+
+    def __hash__(self) -> int:
+        return hash(self.token)
+
+
+ADJUSTER_SESSION = Session("session-adj-117")
 ADJUSTER = "adjuster:adj-117"
 
-# Chapter 10: two more Claims people, who approve payments but run no claims.
+# Chapter 10: two more Claims people, who approve payments but run no claims, so their
+# sessions go to the issuer alone and never into a run.
 MANAGER_SESSION, MANAGER = "session-mgr-204", "manager:mgr-204"
 LEAD_SESSION, LEAD = "session-lead-031", "lead:tl-031"
 
 # Chapter 12: the reconciliation job's own session. It is nobody's, and it names no
 # claim, so its chain can list a partner's tasks for Claims and read none of them.
-RECONCILER_SESSION, RECONCILER = "session-reconcile", "service:reconciler"
+RECONCILER_SESSION, RECONCILER = Session("session-reconcile"), "service:reconciler"
 
 # Chapter 15: the on-call for Claims' seams, whose session the canaries run under. Her
 # caseload is the reserved golden claim ids and nothing else, so a canary borrows no
 # adjuster's authority and can name no customer's claim.
-CANARY_SESSION, CANARY_ONCALL = "session-canary", "oncall:claims-seams"
+CANARY_SESSION, CANARY_ONCALL = Session("session-canary"), "oncall:claims-seams"
 GOLDEN_CLAIMS = frozenset({"CLM-C01", "CLM-C02", "CLM-C03", "CLM-C04",
                            "CLM-C11", "CLM-C12", "CLM-C13"})
 
 # Chapter 16: Claims' CI pipeline, whose runs send the reserved recording ids to the
 # partner stub and nothing else. Its caseload is those ids, as the canary's is hers.
-CI_SESSION, CI_PIPELINE = "session-ci", "service:claims-ci"
+CI_SESSION, CI_PIPELINE = Session("session-ci"), "service:claims-ci"
 RECORDED_CLAIMS = frozenset(f"CLM-R{n:02d}" for n in range(1, 10))
 
 # Chapter 13: Claims itself, when it undoes a step it took. Not a session: the issuer
@@ -71,7 +107,7 @@ RECORDED_CLAIMS = frozenset(f"CLM-R{n:02d}" for n in range(1, 10))
 COMPENSATOR = "service:compensator"
 
 # The issuer's own records: whose session it is, and which claims she is working.
-SESSIONS: dict[str, tuple[str, frozenset[str]]] = {
+SESSIONS: dict[Session | str, tuple[str, frozenset[str]]] = {
     ADJUSTER_SESSION: (ADJUSTER, frozenset({"CLM-1001", "CLM-1002"})),
     MANAGER_SESSION: (MANAGER, frozenset()),
     LEAD_SESSION: (LEAD, frozenset()),
@@ -107,16 +143,21 @@ CANCEL_LIFETIME = 60.0  # a cancel root's life, if the list does not end it soon
 REVOCATION_URL = "http://idp.meridian.test/revocations"  # where partners pull it
 
 
+def _hashed(session: Session | str) -> str:
+    """A session as the file keeps it: enough to refuse it, not enough to use it."""
+    return hashlib.sha256(str(session).encode()).hexdigest()
+
+
 @dataclass
 class MeridianIssuer:
     """The token exchange at the root of every Meridian chain."""
 
-    sessions: dict[str, tuple[str, frozenset[str]]] = field(
+    sessions: dict[Session | str, tuple[str, frozenset[str]]] = field(
         default_factory=lambda: dict(SESSIONS))
     key: Ed25519PrivateKey = field(default_factory=lambda: KEYS[ISSUER])
     now: Callable[[], float] = time.time
     exchanges: int = 0
-    _roots: dict[str, Chain] = field(default_factory=dict)
+    _roots: dict[Session | str, Chain] = field(default_factory=dict)
     # Chapter 7: who is revoked (person -> her roots expiring before this are dead),
     # the list that says so, and every root issued, by chain id, for the resume gate.
     revoked: dict[str, float] = field(default_factory=dict)
@@ -127,8 +168,23 @@ class MeridianIssuer:
     # The closer: what an adjuster's root grants. The hub shape's root names one more
     # field, the estimate history Claims now reads and sends on to Risk.
     grant: Grant = ROOT
+    # v1.1: where revocations outlive this process. None keeps them in memory, which
+    # does only while the keys live there too, as they do here: a restart with keys that
+    # are kept would sign a list with nobody on it.
+    kept: RevocationFile | None = None
+    _serial: int = 0  # the last list's number
+    _ended: set[str] = field(default_factory=set)  # hashes of the sessions revoked
 
-    def exchange(self, session: str) -> Chain:
+    def __post_init__(self) -> None:
+        if self.kept is None:
+            return
+        held = self.kept.load()  # missing or damaged: this issuer does not start
+        self.revoked = {**self.revoked, **held.subjects}
+        self._serial, self._ended = held.serial, set(held.sessions)
+        self.sessions = {token: who for token, who in self.sessions.items()
+                         if _hashed(token) not in self._ended}
+
+    def exchange(self, session: Session | str) -> Chain:
         """An adjuster's session in, a root link addressed to Claims out."""
         if session not in self.sessions:
             raise DelegationRefused("claims", "unknown or ended session")
@@ -143,7 +199,7 @@ class MeridianIssuer:
         self.issued[chain_id((root,))] = root
         return (root,)
 
-    def approve(self, session: str, task_id: str, claim: str, amount: float,
+    def approve(self, session: Session | str, task_id: str, claim: str, amount: float,
                 asked: str) -> Approval:
         """Chapter 10: the approver's own session in, a signed approval out.
 
@@ -161,14 +217,23 @@ class MeridianIssuer:
         for session, (who, _) in list(self.sessions.items()):
             if who == subject:
                 del self.sessions[session]  # no exchange will answer for her again
+                self._ended.add(_hashed(session))
                 self._roots.pop(session, None)  # the cache was the first zombie
         # Links carry no issue time, so the cut is in expiry terms: every root
         # issued before `at` expires before at + ROOT_LIFETIME.
-        self.revoked[subject] = at + ROOT_LIFETIME
+        self.revoked[subject] = self._cut(subject, at + ROOT_LIFETIME)
         return self.publish(at)
 
+    def _cut(self, subject: str, cut: float) -> float:
+        """A cut only ever moves later (v1.1). An entry dated earlier than the last one
+        doesn't shorten it, and one entered late covers every root made until now."""
+        return max(cut, self.now() + ROOT_LIFETIME, self.revoked.get(subject, cut))
+
     def publish(self, now: float) -> RevocationList:
-        serial = self._list.serial + 1 if self._list else 1
+        serial = self._serial + 1
+        if self.kept is not None:  # saved first: no list says what a restart forgets
+            self.kept.save(Kept(serial, dict(self.revoked), frozenset(self._ended)))
+        self._serial = serial
         self._list = sign_list(RevocationList(
             ISSUER, serial, now, now + LIST_EVERY, dict(self.revoked)), self.key)
         return self._list
@@ -178,7 +243,10 @@ class MeridianIssuer:
         if not self.serving:
             raise ListUnavailable(REVOCATION_URL)
         if self._list is None or self.now() >= self._list.next_update:
-            return self.publish(self.now())
+            try:
+                return self.publish(self.now())
+            except OSError as exc:  # the file can't be written: partners go stale
+                raise ListUnavailable(f"revocations not saved: {exc}") from exc
         return self._list
 
     def revoked_id(self, chain: str) -> str:
@@ -197,7 +265,9 @@ class MeridianIssuer:
         """A root for a revoked person, dead on the list from the moment it is minted.
 
         A guard accepts it for one call only: cancelling a task already bound to her,
-        from the workload that sent it. It can start, read, or renew nothing.
+        from the workload that sent it. It can start, read, or renew nothing, and since
+        v1.1 it says so itself: a partner whose copy of the list is a minute old doesn't
+        know that she is revoked, and took it for an ordinary root.
         """
         cut = self.revoked.get(subject)
         if cut is None:
@@ -207,7 +277,7 @@ class MeridianIssuer:
             raise DelegationRefused("claims", f"every chain for {subject} has expired")
         claims = frozenset().union(*(r.claims for r in self.issued.values()
                                      if r.subject == subject))
-        return self._root(subject, claims, expires)
+        return self._root(subject, claims, expires, CANCEL)
 
     def compensation_chain(self) -> Chain:
         """Chapter 13: the root a compensation of the run's claim is sent under."""
@@ -227,6 +297,10 @@ class MeridianIssuer:
         session = run_value("session")
         if not session:
             raise DelegationRefused("claims", "this run carries no adjuster session")
+        if not isinstance(session, Session) and run_value("checkpoint_ns") is not None:
+            raise DelegationRefused("claims", "the run carries its session as plain "
+                                    "text, which LangGraph copies into every "
+                                    "checkpoint: pass a Session")
         root = self._roots.get(session)
         if root is None or root[0].expires - 60 <= self.now():
             root = self._roots[session] = self.exchange(session)

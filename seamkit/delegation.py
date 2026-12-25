@@ -31,16 +31,22 @@ import time
 from collections.abc import Callable, Generator, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
+from functools import partial
 from itertools import pairwise
 from typing import Any
 
 import httpx
+from a2a.helpers import get_data_parts
+from a2a.server.routes.jsonrpc_dispatcher import JsonRpcDispatcher
 from a2a.types import AgentCard
+from a2a.types import Message as A2AMessage
+from a2a.utils.errors import InvalidParamsError
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
     Ed25519PublicKey,
 )
+from google.protobuf.json_format import ParseDict, ParseError
 from langchain_core.runnables import ensure_config
 from langchain_core.runnables.config import var_child_runnable_config
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -79,6 +85,16 @@ class Grant:
     fields: frozenset[str]
     hops: int
     tasks: frozenset[str] = frozenset()  # Chapter 13: a compensation's one task
+
+
+# What a chain made for a cancel grants (v1.1): one method's name in the place of a skill,
+# no field, and one hop, the link that carries it. It stands in the signed skills, so a
+# partner that has never heard of it reads the chain, and refuses any order under it.
+CANCEL = Grant(frozenset({"CancelTask"}), frozenset(), 1)
+
+
+def for_a_cancel(link: Link) -> bool:
+    return bool(CANCEL.skills & link.skills)
 
 
 # Encoding, digests and signatures -----------------------------------------------------
@@ -239,7 +255,8 @@ class DelegationAuth(httpx.Auth):
         chain = self.parent()  # the run's chain: none is a refusal, never a fallback
         claim = claim_named(request.content)  # a read names none: keep the parent's
         claims = frozenset([claim]) if claim else chain[-1].claims
-        link = mint(chain, self.key, self.owner, self.audience, self.grant_now(), claims)
+        grant = replace(CANCEL, hops=0) if for_a_cancel(chain[-1]) else self.grant_now()
+        link = mint(chain, self.key, self.owner, self.audience, grant, claims)
         request.headers[HEADER] = encode((*chain, link))
         yield request
 
@@ -263,6 +280,13 @@ class Verified:
     chain_id: str
     subject: str
     tenant: str  # from the pinned root, never from the request
+    # v1.1: the guard's record of the task this request opens, called with its id and its
+    # conversation's before any work on it starts; None when the request opens none
+    opens: Callable[[str, str], None] | None = field(
+        default=None, compare=False, repr=False)
+    # v1.1: what this chain sees of a task in a list: "all", "bare" (that its workload
+    # sent it, and nothing it says) or "" (nothing, not even that it exists)
+    sees: Callable[[str], str] | None = field(default=None, compare=False, repr=False)
 
     @property
     def scope(self) -> Link:
@@ -271,6 +295,11 @@ class Verified:
     @property
     def path(self) -> tuple[str, ...]:
         return tuple(link.issuer for link in self.chain)
+
+    @property
+    def holder(self) -> str:
+        """The customer and its workload: a workload's name is only its own company's."""
+        return f"{self.tenant}/{self.path[-1]}"
 
 
 def verify(chain: Chain, peer: str, me: str, trusts: Mapping[str, Trust],
@@ -366,11 +395,65 @@ def _replay(body: bytes, receive: Receive) -> Receive:
     return again
 
 
+def _object(body: bytes) -> dict[str, Any]:
+    """A request's JSON object; {} for anything else, which names no method."""
+    try:
+        read = json.loads(body)
+    except ValueError:
+        return {}
+    return read if isinstance(read, dict) else {}
+
+
 async def _answer(send: Send, status: int, payload: dict[str, Any]) -> None:
     body = json.dumps(payload).encode()
     await send({"type": "http.response.start", "status": status,
                 "headers": [(b"content-type", b"application/json")]})
     await send({"type": "http.response.body", "body": body})
+
+
+# What a request says ------------------------------------------------------------------
+
+def data_of(message: A2AMessage) -> dict[str, Any]:
+    """The data a message carries: the one reader for the guard and for the work (v1.1).
+
+    A2A lets a message have any number of parts. Two readers that each pick one can pick
+    different ones, and then what was checked is not what runs. So a message has exactly
+    one part here, a data part holding an object, and anything else is refused.
+    """
+    data = get_data_parts(message.parts)
+    if len(message.parts) != 1 or not data or not isinstance(data[0], dict):
+        raise InvalidParamsError(message="a message carries exactly one data part")
+    return data[0]
+
+
+# Every method the guard has a check for, and the check it gets (v1.1). A method that is
+# not here is refused, whatever the server behind the guard would do with it.
+SENDS = frozenset({"SendMessage", "SendStreamingMessage"})  # the link's scope
+ON_A_TASK: Mapping[str, str] = {  # the task's own record; the field that names the task
+    "GetTask": "id", "CancelTask": "id", "SubscribeToTask": "id",
+    "CreateTaskPushNotificationConfig": "task_id",
+    "GetTaskPushNotificationConfig": "task_id",
+    "ListTaskPushNotificationConfigs": "task_id",
+    "DeleteTaskPushNotificationConfig": "task_id"}
+LISTS = "ListTasks"
+
+
+def _skill(message: A2AMessage) -> str:
+    return str(message.metadata["skill"]) if "skill" in message.metadata else ""
+
+
+def request_of(me: str, rpc: Mapping[str, Any]) -> Any:
+    """A JSON-RPC body as the server behind the guard will read it (v1.1): the SDK's own
+    message for the method, parsed the way its dispatcher does. A reading of the raw
+    JSON would miss every other spelling the protocol allows, `task_id` for `taskId`."""
+    method = str(rpc.get("method", ""))
+    if method not in SENDS and method not in ON_A_TASK and method != LISTS:
+        raise DelegationRefused(me, f"no check for method {method or 'none'}")
+    model = JsonRpcDispatcher.METHOD_TO_MODEL[method]
+    try:
+        return ParseDict(rpc.get("params", {}), model(), ignore_unknown_fields=True)
+    except (ParseError, AttributeError, TypeError) as exc:
+        raise DelegationRefused(me, f"the {method} request does not parse") from exc
 
 
 @dataclass
@@ -384,16 +467,20 @@ class Guard:
     tasks: dict[str, tuple[str, str]] = field(default_factory=dict)  # (subject, claim)
     log: list[dict[str, Any]] = field(default_factory=list)  # the partner's own record
     revoked: RevocationCheck | None = None  # Chapter 7: re-checked on every call
-    holders: dict[str, str] = field(default_factory=dict)  # task -> workload that sent it
+    # task -> who sent it, the customer and its workload (Verified.holder)
+    holders: dict[str, str] = field(default_factory=dict)
+    orders: dict[str, str] = field(default_factory=dict)  # task -> the skill it ordered
+    # conversation (contextId) -> the holder, claim and skill it was opened for (v1.1)
+    contexts: dict[str, tuple[str, str, str]] = field(default_factory=dict)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http" or scope["method"] != "POST":
             await self.app(scope, receive, send)  # the card stays public
             return
         body = await _read_body(receive)
-        rpc = json.loads(body or b"{}")
+        rpc = _object(body)
         try:
-            verified, claim = self.check(scope, rpc)
+            verified = self.check(scope, rpc)
         except DelegationRefused as exc:
             self.log.append(self._entry(scope, rpc, exc.detail))
             await _answer(send, 403, {"jsonrpc": "2.0", "id": rpc.get("id"), "error": {
@@ -404,92 +491,123 @@ class Guard:
                 "code": -32001, "message": "Task not found"}})
             return
         self.log.append(self._entry(scope, rpc, "", verified))
-        await self.app({**scope, "auth": verified}, _replay(body, receive),
-                       self._remember(send, verified, claim))
+        await self.app({**scope, "auth": verified}, _replay(body, receive), send)
 
-    def check(self, scope: Scope, rpc: Mapping[str, Any]) -> tuple[Verified, str]:
+    def check(self, scope: Scope, rpc: Mapping[str, Any]) -> Verified:
         headers = dict(scope["headers"])
         chain = decode(headers.get(HEADER.encode(), b"").decode())
         verified = verify(chain, peer_of(scope), self.me, self.trusts, self.now())
-        params = rpc.get("params", {})
-        peer = peer_of(scope)
+        request, peer = request_of(self.me, rpc), peer_of(scope)
+        method = rpc["method"]  # request_of read it: it has a check
+        named = str(getattr(request, ON_A_TASK.get(method, ""), ""))
         if self.revoked and (why := self.revoked(verified.chain, self.now())):
-            if self._cancels_own_task(scope, rpc, verified):  # the one exception
-                return verified, self._owned(str(params.get("id", "")), verified, peer)
+            if method == "CancelTask" and self._cancels_own_task(  # the one exception
+                    named, verified):
+                return verified
             raise DelegationRevoked(self.me, why)
-        if rpc.get("method") != "SendMessage":  # a read, a cancel: bound to the task
-            return verified, self._owned(str(params.get("id", "")), verified, peer)
-        message = params.get("message", {})
-        data = (message.get("parts") or [{}])[0].get("data", {})
-        skill = str(message.get("metadata", {}).get("skill", ""))
-        task_id = str(message.get("taskId", ""))
-        claim = self._owned(task_id, verified, peer) if task_id else str(
+        if for_a_cancel(verified.scope):  # also before the list says she is revoked
+            if method != "CancelTask":
+                raise DelegationRefused(self.me, "this chain is for a cancel alone")
+            if not self._cancels_own_task(named, verified):
+                raise TaskHidden(named)
+            return verified
+        if method == LISTS:  # the handler lists only what this chain sees
+            return replace(verified, sees=partial(self._sees, verified))
+        if method not in SENDS:  # a read, a cancel: bound to the task
+            self._owned(named, verified)
+            return verified
+        message = request.message
+        try:
+            data = data_of(message)
+        except InvalidParamsError as exc:
+            raise DelegationRefused(self.me, exc.message) from exc
+        skill = _skill(message)
+        task_id = message.task_id
+        claim = self._owned(task_id, verified) if task_id else str(
             data.get("claim_id", ""))
         if problems := outside(verified.scope, skill, data, claim):
             raise DelegationRefused(self.me, "; ".join(problems))
+        if task_id:
+            self._continues(task_id, skill, data, claim)
+        elif message.context_id and self.contexts.get(message.context_id) != (
+                verified.holder, claim, skill):
+            raise DelegationRefused(self.me, "the conversation this order joins was not "
+                                             f"opened by {verified.holder} for {claim} "
+                                             f"and {skill}")
         if undoes := str(data.get("task", "")):  # Chapter 13: only its sender undoes it
             _, bound = self.tasks.get(undoes, ("", ""))
-            if self.holders.get(undoes) != peer or bound != claim:
+            if self.holders.get(undoes) != verified.holder or bound != claim:
                 raise DelegationRefused(self.me, f"task {undoes} was not sent by {peer} "
                                                  f"for {claim}")
-        return verified, claim
+        return replace(verified, opens=partial(self._opened, verified, claim, skill))
 
-    def _cancels_own_task(self, scope: Scope, rpc: Mapping[str, Any],
-                          verified: Verified) -> bool:
+    def _continues(self, task_id: str, skill: str, data: Mapping[str, Any],
+                   claim: str) -> None:
+        """A follow-up says more about the order that opened its task, and only that."""
+        if skill != self.orders.get(task_id):
+            raise DelegationRefused(self.me, f"task {task_id} was not ordered as {skill}")
+        if "claim_id" in data and data["claim_id"] != claim:
+            raise DelegationRefused(self.me, f"task {task_id} is for {claim}, not "
+                                             f"{data['claim_id']}")
+
+    def _cancels_own_task(self, task_id: str, verified: Verified) -> bool:
         """A cancel only reduces authority: allowed under a dead chain, narrowly.
 
-        The task must be one this guard recorded, for the chain's person, and the call
-        must come from the workload that sent it.
-        """
-        task_id = str(rpc.get("params", {}).get("id", ""))
-        subject, _ = self.tasks.get(task_id, ("", ""))
-        return (rpc.get("method") == "CancelTask" and subject == verified.subject
-                and self.holders.get(task_id) == peer_of(scope))
-
-    def _owned(self, task_id: str, verified: Verified, peer: str = "") -> str:
-        """A task is readable only under a chain for its person and its claim.
-
-        Since Chapter 13, also under a link that names the task, from the workload that
-        sent it: a compensation reads and cancels the one task it undoes.
+        The task must be one this guard recorded, for the chain's person and claim, and
+        the call must come from the workload that sent it.
         """
         subject, claim = self.tasks.get(task_id, ("", ""))
-        if not subject:
-            return ""  # not ours to judge: the handler answers for unknown tasks
-        named = task_id in verified.scope.tasks and claim in verified.scope.claims
-        if named and self.holders.get(task_id) == peer:
-            return claim
-        if subject != verified.subject or claim not in verified.scope.claims:
+        return (subject == verified.subject and claim in verified.scope.claims
+                and self.holders.get(task_id) == verified.holder)
+
+    def _owned(self, task_id: str, verified: Verified) -> str:
+        """A task is readable only by the workload that sent it, for the claim it was
+        sent for, under a chain for its person that grants the skill it ordered.
+
+        Since Chapter 13, also under a link that names the task: a compensation reads and
+        cancels the one task it undoes. A task this guard has no record of is nobody's,
+        and hidden from everybody (v1.1).
+        """
+        subject, claim = self.tasks.get(task_id, ("", ""))
+        if (not subject or self.holders.get(task_id) != verified.holder
+                or claim not in verified.scope.claims):
             raise TaskHidden(task_id)
-        return claim
+        ordered = self.orders.get(task_id) in verified.scope.skills
+        if task_id in verified.scope.tasks or (subject == verified.subject and ordered):
+            return claim
+        raise TaskHidden(task_id)
 
-    def _remember(self, send: Send, verified: Verified, claim: str) -> Send:
-        chunks: list[bytes] = []
-
-        async def recording(message: Message) -> None:
-            if message["type"] == "http.response.body":
-                chunks.append(message.get("body", b""))
-                if not message.get("more_body"):
-                    self._record_task(b"".join(chunks), verified, claim)
-            await send(message)
-
-        return recording
-
-    def _record_task(self, body: bytes, verified: Verified, claim: str) -> None:
+    def _sees(self, verified: Verified, task_id: str) -> str:
+        if self.holders.get(task_id) != verified.holder:
+            return ""
         try:
-            result = json.loads(body).get("result", {})
-        except ValueError:
-            return
-        task = result.get("task", result) if isinstance(result, dict) else {}
-        if isinstance(task, dict) and task.get("id") and claim:
-            self.tasks.setdefault(str(task["id"]), (verified.subject, claim))
-            self.holders.setdefault(str(task["id"]), verified.path[-1])
+            self._owned(task_id, verified)
+        except TaskHidden:
+            return "bare"
+        return "all"
+
+    def _opened(self, verified: Verified, claim: str, skill: str, task_id: str,
+                context_id: str) -> None:
+        """A send reached a task: its first sender owns it, before any work runs on it.
+
+        It used to be read off the answer, so a task whose answer was a stream, an error
+        or nothing at all belonged to nobody, and anybody could read it.
+        """
+        self.tasks.setdefault(task_id, (verified.subject, claim))
+        self.holders.setdefault(task_id, verified.holder)
+        self.orders.setdefault(task_id, skill)
+        self.contexts.setdefault(context_id, (verified.holder, claim, skill))
 
     def _entry(self, scope: Scope, rpc: Mapping[str, Any], refused: str,
                verified: Verified | None = None) -> dict[str, Any]:
-        message = rpc.get("params", {}).get("message", {})
+        try:  # what a refused request asked for, if it can be read at all
+            asked = request_of(self.me, rpc)
+        except DelegationRefused:
+            asked = None
         chain = verified.chain if verified else _quiet_decode(scope)
         return {"method": rpc.get("method", ""), "peer": peer_of(scope),
-                "skill": message.get("metadata", {}).get("skill", ""),
+                "skill": _skill(asked.message) if rpc.get("method") in SENDS and asked
+                else "",
                 "chain": chain_id(chain) if chain else "",
                 "subject": chain[-1].subject if chain else "",
                 "path": tuple(link.issuer for link in chain), "refused": refused,
