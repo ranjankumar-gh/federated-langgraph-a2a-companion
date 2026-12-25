@@ -10,6 +10,11 @@ approver at Claims and one at Finance, two different people. The graph asks each
 and Finance's inbox answers it. `addressed=False` deploys 2026.12 as it first shipped,
 with two bare interrupt() calls behind Chapter 3's executor: the opening incident.
 
+Each owner vouches for its own person. Meridian's signature names the approver at Claims;
+Finance looks its own approver up in its own list (`FINANCE_APPROVERS`). An answer that
+proves nothing is refused, and the question stays open for the right person. A no is an
+answer: it closes the question, and nothing is paid.
+
 Release 2026.14 (Chapter 12) states a key window on pay_claim: for 24 hours, a send that
 repeats a key gets the task the first send opened. The key index is kept across releases
 with the task store, and a restore from backup takes both back; the `paid` log, which
@@ -26,7 +31,7 @@ behind it, so the executor answers it directly.
 import copy
 
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import date
 from typing import Any, TypedDict, cast
@@ -52,7 +57,7 @@ from meridian.identity import (
     MERIDIAN_TRUSTS,
     revocation_sources,
 )
-from seamkit.approval import decode_approval, refuse_approval
+from seamkit.approval import SAID_NO, decode_approval, refuse_approval
 from seamkit.cards import card_digest
 from seamkit.contract import Field, SeamTerms, SkillTerms, publish
 from seamkit.delegation import Guard, Verified, chain_id
@@ -124,6 +129,11 @@ TERMS = {"2026.10": FINANCE_TERMS, "2026.11": FINANCE_TERMS_2026_11,
 TWO_PARTY = frozenset({"2026.12", "2026.12.1", "2026.13", "2026.14", "2026.15"})
 TWO_PARTY_OVER = 2_500.0
 
+# Who may answer at Finance, by the name Finance's own directory gives them.
+FINANCE_APPROVERS: Mapping[str, str] = {
+    "finance:fa-12": "finance/payments_approver",
+    "finance:fa-31": "finance/alternate_approver"}
+
 
 @dataclass(frozen=True)
 class Backup:
@@ -134,7 +144,8 @@ class Backup:
 
 
 class ApprovalRefused(SeamError):
-    """An answer to Finance's approval question is not an approval Finance can verify."""
+    """An answer to Finance's approval question is not an approval Finance can use: it
+    does not verify, it came from the wrong person, or it was a no."""
 
 
 class PaymentState(TypedDict, total=False):
@@ -142,6 +153,8 @@ class PaymentState(TypedDict, total=False):
     payment_ref: str
     approvers: list[str]  # Chapter 10: who approved, as each owner's identity says
     task_id: str  # Chapter 13: the task that made the payment, which a void names
+    refused: str  # why the last answer was refused; "" once one was accepted
+    again: int  # how often a question on this task was asked again
 
 
 def make_payment(state: PaymentState, config: RunnableConfig) -> PaymentState:
@@ -202,6 +215,8 @@ class FinancePartner:
     push: httpx.AsyncClient | None = None
     # Chapter 17: Finance signs its half of every seam receipt, a CI rule inside Meridian
     countersigns: bool = False
+    # Who Finance says may approve a payment, and in which role
+    approvers: dict[str, str] = field(default_factory=lambda: dict(FINANCE_APPROVERS))
 
     def __post_init__(self) -> None:
         sources = (revocation_sources() if self.revocations is None
@@ -215,8 +230,12 @@ class FinancePartner:
             graph.add_node("claims_approval", self._claims_approval)
             graph.add_node("finance_approval", self._finance_approval)
             graph.add_edge(START, "claims_approval")
-            graph.add_edge("claims_approval", "finance_approval")
-            graph.add_edge("finance_approval", "make_payment")
+            graph.add_conditional_edges(  # refused: the same question, still open
+                "claims_approval", lambda s: "again" if s.get("refused") else "next",
+                {"again": "claims_approval", "next": "finance_approval"})
+            graph.add_conditional_edges(
+                "finance_approval", lambda s: "again" if s.get("refused") else "next",
+                {"again": "finance_approval", "next": "make_payment"})
         else:
             graph.add_edge(START, "make_payment")
         graph.add_edge("make_payment", END)
@@ -310,8 +329,18 @@ class FinancePartner:
 
     def _question(self, state: PaymentState, stage: str) -> dict[str, Any]:
         claim = state["claim"]
-        return {"needs": "approval", "stage": stage, "claim_id": claim["claim_id"],
-                "amount": claim["amount"]}
+        question = {"needs": "approval", "stage": stage,
+                    "claim_id": claim["claim_id"], "amount": claim["amount"]}
+        if refused := state.get("refused"):  # a new question: it says why it is asked
+            # a float: that is how a number comes back off the wire, into the digest
+            question |= {"refused": refused, "again": float(state.get("again", 0))}
+        return question
+
+    def _refuse(self, state: PaymentState, why: str, task: str) -> PaymentState:
+        """A no ends the task; any other refused answer leaves the question open."""
+        if why == SAID_NO:
+            raise ApprovalRefused("payments", why, task)
+        return {"refused": why, "again": state.get("again", 0) + 1}
 
     def _claims_approval(self, state: PaymentState,
                          config: RunnableConfig) -> PaymentState:
@@ -328,12 +357,13 @@ class FinancePartner:
                               question["amount"], question_digest(
                                   {**question, "to": "claims/claims_manager"}))
         if why:  # the answer's body never says who answered; the signature does
-            raise ApprovalRefused("payments", why, task)
+            return self._refuse(state, why, task)
         approval = decode_approval(str(cast(dict[str, Any], answer)["approval"]))
         assert approval is not None  # refuse_approval decoded it already
-        return {"approvers": [approval.approver]}
+        return {"approvers": [approval.approver], "refused": ""}
 
-    def _finance_approval(self, state: PaymentState) -> PaymentState:
+    def _finance_approval(self, state: PaymentState,
+                          config: RunnableConfig) -> PaymentState:
         if state["claim"]["amount"] <= TWO_PARTY_OVER:
             return {}
         question = self._question(state, "second approver")
@@ -341,15 +371,34 @@ class FinancePartner:
             interrupt(question)
             return {"approvers": [*state.get("approvers", []), "finance (unverified)"]}
         answer = ask(question, "finance", "payments_approver")
-        approver, approvers = str(answer["approver"]), state.get("approvers", [])
-        if approver in approvers:  # two-party means two people
-            raise ApprovalRefused("payments", f"{approver} has already approved")
-        return {"approvers": [*approvers, approver]}
+        approver, approvers = str(answer.get("approver", "")), state["approvers"]
+        if why := self._not_ours(approver, approvers):
+            return self._refuse(state, why, "")
+        if answer.get("approved") is not True:
+            return self._refuse(state, SAID_NO, str(config["configurable"]["task_id"]))
+        return {"approvers": [*approvers, approver], "refused": ""}
 
-    async def approve(self, task_id: str, approver: str) -> str:
-        """Finance's own inbox: one of Finance's approvers answers. Never over A2A."""
-        return await self.executor.answer(task_id, {"approver": approver},
-                                          holds=self._holds)
+    def _not_ours(self, approver: str, approvers: Collection[str]) -> str:
+        """Why this is nobody Finance lets give the second approval, or ""."""
+        if not approver or approver not in self.approvers:
+            return f"{approver or 'nobody'} is not an approver Finance names"
+        if approver in approvers:  # two-party means two people
+            return f"{approver} has already approved"
+        return ""
+
+    async def approve(self, task_id: str, approver: str, approved: bool = True) -> str:
+        """Finance's own inbox: one of Finance's approvers answers. Never over A2A.
+
+        A name Finance does not know is refused here, and the question stays open.
+        """
+        waiting = self.executor.waiting.get(task_id)
+        if waiting is None:
+            raise ApprovalRefused("payments", "no question is open here", task_id)
+        state = (await self.graph.aget_state(waiting.config)).values
+        if why := self._not_ours(approver, state.get("approvers", [])):
+            raise ApprovalRefused("payments", why, task_id)
+        return await self.executor.answer(
+            task_id, {"approver": approver, "approved": approved}, holds=self._holds)
 
     def _holds(self, config: RunnableConfig) -> str:
         """The commit act point: does the chain the task last held still hold?"""

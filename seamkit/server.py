@@ -8,7 +8,8 @@ becomes one artifact. The caller never sees the partner's checkpoint.
 Since Chapter 10 a question can name who must answer it (`ask`). The executor keeps a
 question addressed to its own people inside: the task stays working, with a status
 message naming who it waits on and since when, and the partner's own inbox answers it
-later, from outside any request (`answer`). Only a question for the caller crosses.
+later, from outside any request (`answer`). Only a question for the caller crosses, and
+no message answers a question that did not.
 
 A partner that verifies delegation chains puts a Guard (seamkit.delegation) in front of
 this app. The guard leaves the verified chain in the request's auth, and the executor
@@ -441,9 +442,13 @@ class GraphExecutor(AgentExecutor):
         if "ceiling" in call.state:  # Chapter 18: the most the caller will pay
             config["configurable"]["ceiling"] = call.state["ceiling"]
         data = get_data_parts(context.message.parts)[0]
-        if context.task_id in self.held:  # a renewal: resume with the held answer
+        renewed = context.task_id in self.held
+        if renewed:  # a renewal: resume with the held answer
             data = self.held.pop(context.task_id)
         paused = (await self.graph.aget_state(config)).interrupts
+        if paused and not renewed and self._ours(paused[0].value):
+            await self._still_waiting(updater)  # no message answers our own people
+            return
         run = Command(resume=data) if paused else self.to_input(data)
         headers = call.state.get("headers", {})
         verified = verified_of(call)
@@ -479,6 +484,17 @@ class GraphExecutor(AgentExecutor):
         await updater.add_artifact([new_data_part(self.to_artifact(out))],
                                    name=self.name)
         await updater.complete()
+
+    def _ours(self, question: Any) -> bool:
+        """Is this question addressed to one of the partner's own people?"""
+        to = str(question.get("to", "")) if isinstance(question, dict) else ""
+        return bool(self.own) and to.startswith(f"{self.own}/")
+
+    async def _still_waiting(self, updater: TaskUpdater) -> None:
+        """Say again who the task waits on: what the caller sent changed nothing."""
+        if held := self.waiting.get(updater.task_id):
+            await updater.start_work(updater.new_agent_message(
+                [new_data_part({"waiting_on": held.to, "since": held.since})]))
 
     def _stamp(self) -> str:
         at = self.now() if self.now else datetime.now(UTC).timestamp()

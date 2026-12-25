@@ -34,7 +34,6 @@ from seamkit.contract import NO_CROSSING, check
 from seamkit.drill import Clock
 from seamkit.errors import (
     ContractBreach,
-    PartnerFailed,
     PartnerNeedsInput,
     TaskUnfinished,
     WaitExpired,
@@ -183,8 +182,9 @@ async def test_finance_refuses_an_answer_that_does_not_prove_who_approved(
     asked = {**asked_of(await graph.ainvoke(clean_claim(), thread("c1"))), **change}
     answer = ({"approved": True} if who == "bare" else meridian.approval(
         LEAD_SESSION if who == "lead" else MANAGER_SESSION, asked))
-    with pytest.raises(PartnerFailed):
-        await graph.ainvoke(Command(resume=answer), thread("c1"))
+    out = await graph.ainvoke(Command(resume=answer), thread("c1"))
+    assert asked_of(out)["refused"]  # the question stays open for the right person
+    assert meridian.finance.executor.waiting == {}  # and never went on to Finance's own
     assert meridian.finance.paid == []
 
 
