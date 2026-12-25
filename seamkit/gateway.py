@@ -10,7 +10,8 @@ constructors, so each control runs in the order its chapter's tests pin.
 
 It adds no rule a partner sees. It adds one rule of its own: `check` refuses to start a
 seam that is missing a control the owner's policy requires, unless the seam's entry
-waives it with a reason a reviewer can read.
+waives it with a reason a reviewer can read, the name of whoever accepted the gap, and
+the date it ends. Since v1.1 it looks at the parts that were built, not at the plan.
 
 A gateway belongs to one owner and runs in that owner's process. It is never shared:
 an owner's ledger, resume checks and compensations need the owner's checkpoint, which a
@@ -22,9 +23,12 @@ witness) read the same expectations files; the gateway lists them and does not r
 them.
 """
 
+import time
 import tomllib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, date, datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -102,15 +106,45 @@ class UnguardedSeam(Exception):
 
 
 @dataclass(frozen=True)
+class Waiver:
+    """A gap somebody accepted (v1.1): why, who, and until when. One that lacks any of
+    them, or has run out, lets nothing off."""
+
+    reason: str = ""
+    accepted_by: str = ""
+    until: date | None = None  # the first day it no longer holds
+
+    @classmethod
+    def read(cls, entry: Any) -> "Waiver":
+        """One line of a gateway file; a bare string is a reason that nobody signed."""
+        if not isinstance(entry, Mapping):
+            return cls(str(entry))
+        until = entry.get("until")
+        if isinstance(until, datetime) or not isinstance(until, date):
+            until = None
+        return cls(str(entry.get("reason", "")), str(entry.get("accepted_by", "")), until)
+
+    def fails(self, today: date) -> str:
+        """Why this waiver lets nothing off, or ""."""
+        if not self.reason.strip():
+            return "its waiver gives no reason"
+        if not self.accepted_by.strip():
+            return "its waiver names nobody"
+        if self.until is None:
+            return "its waiver has no end date"
+        return f"its waiver ran out on {self.until}" if today >= self.until else ""
+
+
+@dataclass(frozen=True)
 class SeamConfig:
     """One seam the owner sends on: its expectations, its partner, what its link
-    grants, and the controls it is let off, each with its reason."""
+    grants, and the controls it is let off, each with its waiver."""
 
     expects: Expectations
     url: str
     grant: Grant
     shape: str = "node"  # "node": the graph decides the call; "tool": a model does
-    waivers: Mapping[str, str] = field(default_factory=dict)
+    waivers: Mapping[str, Waiver] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -147,7 +181,7 @@ class GatewayConfig:
                       frozenset(expects.sends) | frozenset(grant.get("also", [])),
                       int(grant["hops"])),
                 str(entry.get("shape", "node")),
-                {k: str(v) for k, v in entry.get("waive", {}).items()})
+                {k: Waiver.read(v) for k, v in entry.get("waive", {}).items()})
         serves = raw.get("serves")
         mapped = raw.get("ownership")
         return cls(str(raw["owner"]), str(raw["workload"]), tuple(raw["requires"]),
@@ -195,7 +229,7 @@ class Runtime:
     # Inbound: the tenants' issuers this owner's guard verifies, and its list check
     trusts: Mapping[str, Trust] = field(default_factory=dict)
     revoked: RevocationCheck | None = None
-    now: Callable[[], float] = field(default=lambda: 0.0)
+    now: Callable[[], float] = time.time
 
 
 @dataclass
@@ -205,7 +239,8 @@ class Gateway:
     config: GatewayConfig
     runtime: Runtime
     connections: dict[str, PartnerConnection] = field(default_factory=dict)
-    built: dict[str, RemoteAgentNode] = field(default_factory=dict)
+    built: dict[str, RemoteAgentNode] = field(default_factory=dict)  # a tool's as well
+    clients: dict[str, httpx.AsyncClient] = field(default_factory=dict)
 
     async def connect(self, http: Mapping[str, httpx.AsyncClient]) -> None:
         """Fetch each card, decide its trust, check its terms, and set its chain."""
@@ -218,7 +253,7 @@ class Gateway:
             http[seam].auth = DelegationAuth(self.config.workload, rt.key, owner.lower(),
                                              sc.grant, rt.root, conn.card,
                                              conn.trust.covers)
-            self.connections[seam] = conn
+            self.connections[seam], self.clients[seam] = conn, http[seam]
 
     def outbound(self, seam: str) -> RemoteAgentNode:
         """The seam's node, every control its expectations declare, in the node's order.
@@ -249,7 +284,8 @@ class Gateway:
         breaker = SeamBreaker(seam, e.owner, e.skill, e.breaker) if e.breaker else None
         return remote_skill_tool(conn, e.skill, e.owner, rt.log,
                                  rules=seam_spec(e).rules, breaker=breaker,
-                                 receipts=self._receipts(e), authority=rt.authority)
+                                 receipts=self._receipts(e), authority=rt.authority,
+                                 keep=partial(self.built.__setitem__, seam))
 
     def _receipts(self, e: Expectations) -> Receipts:
         rt = self.runtime
@@ -277,9 +313,12 @@ class Gateway:
                      revoked=rt.revoked, **guarded)
 
     def points(self, seam: str) -> list[Point]:
-        """What is on: each control on the seam, its property, and its chapter."""
+        """What is on: each control on the seam, its property, and its chapter. A
+        control is on if the seam's file asks for it and the node or the client that
+        was built carries it (v1.1)."""
         sc, e = self.config.seams[seam], self.config.seams[seam].expects
-        conn = self.connections.get(seam)
+        node = self.built.get(seam)
+        conn = node.partner if node is not None else self.connections.get(seam)
         on: dict[str, str] = {}
         if conn and conn.terms:
             held = conn.terms[0].revision
@@ -290,17 +329,21 @@ class Gateway:
         if conn and conn.trust:
             on["trust"] = (f"card trusted by {conn.trust.pinned_by}" if conn.trust.trusted
                            else f"card refused: {conn.trust.refused}")
-        onward = sorted(sc.grant.skills - {e.skill})
-        on["chain"] = (f"link for {e.skill}, {sc.grant.hops} hop(s) below"
-                       + (f", may pass on {', '.join(onward)}" if onward else ""))
-        if self.runtime.gate is not None or self.runtime.rechecks:
+        client = self.clients.get(seam)
+        if client is not None and isinstance(client.auth, DelegationAuth):
+            onward = sorted(sc.grant.skills - {e.skill})
+            on["chain"] = (f"link for {e.skill}, {sc.grant.hops} hop(s) below"
+                           + (f", may pass on {', '.join(onward)}" if onward else ""))
+        gated = type(node) not in (FilteredNode, RemoteAgentNode)  # the owner's gate
+        if node is not None and (gated or self.runtime.rechecks):
             seconds = conn.terms[0].revocation_seconds if conn and conn.terms else None
             on["revocation"] = ("re-checked at every act point"
                                 + (f"; revoked within {seconds} s" if seconds else ""))
-        rules = seam_spec(e).rules or {}
-        text = sum(1 for rule in rules.values() if rule.kind == "text")
-        on["ingress"] = f"{len(rules)} field(s) filtered, {text} quarantined"
-        if sc.shape == "node":
+        if node is not None and node.seam.rules is not None:
+            rules = seam_spec(e).rules or {}
+            text = sum(1 for rule in rules.values() if rule.kind == "text")
+            on["ingress"] = f"{len(rules)} field(s) filtered, {text} quarantined"
+        if node is not None and sc.shape == "node":
             on["ledger"] = "intent and key recorded before the send"
             if e.roles:
                 on["resume"] = (f"asked only of {', '.join(e.roles)}, "
@@ -312,12 +355,14 @@ class Gateway:
                            f"{e.retry.deadline_seconds:g} s deadline")
         elif e.lookup:
             on["retry"] = "looked up before a send: the partner honours no key"
-        if e.breaker:
-            on["breaker"] = (f"{e.breaker.failures} in {e.breaker.window_seconds:g} s "
-                             f"opens it; {e.breaker.mode}")
-        on["receipts"] = ("countersigned" if e.receipts == "countersigned"
-                          else "ours, with the partner's half when it sends one")
-        if e.budget and sc.shape == "node":
+        if e.breaker and node is not None and node.breaker is not None:
+            trips = node.breaker.policy
+            on["breaker"] = (f"{trips.failures} in {trips.window_seconds:g} s "
+                             f"opens it; {trips.mode}")
+        if node is not None and node.receipts is not None:
+            on["receipts"] = ("countersigned" if node.receipts.countersigned
+                              else "ours, with the partner's half when it sends one")
+        if e.budget and node is not None and node.costs is not None:
             on["budget"] = f"ceiling {e.budget.per_task:g} per task"
         if e.evidence:
             on["evidence"] = (f"kept {e.evidence.retain_days} days, produced within "
@@ -330,13 +375,21 @@ class Gateway:
         """Refuse to start any seam that lacks a required control it has not waived."""
         for seam, sc in self.config.seams.items():
             on = {p.control for p in self.points(seam)}
-            missing = [c for c in self.config.requires
-                       if c not in on and c not in sc.waivers]
+            missing = [lacks for c in self.config.requires
+                       if c not in on and (lacks := self.unwaived(seam, c))]
             if missing:
                 raise UnguardedSeam(seam, missing)
 
+    def unwaived(self, seam: str, control: str) -> str:
+        """The control, with what's wrong with its waiver; "" if a waiver lets it off."""
+        if (waiver := self.config.seams[seam].waivers.get(control)) is None:
+            return control
+        today = datetime.fromtimestamp(self.runtime.now(), UTC).date()
+        why = waiver.fails(today)
+        return f"{control} ({why})" if why else ""
+
     def waived(self, seam: str) -> dict[str, str]:
-        return dict(self.config.seams[seam].waivers)
+        return {c: w.reason for c, w in self.config.seams[seam].waivers.items()}
 
     def inventory(self, caller: str) -> SeamInventory:
         """Chapter 1's inventory for this owner's seams, every column from its points."""
@@ -347,7 +400,7 @@ class Gateway:
             for prop in PROPERTIES:
                 cells = [f"{p.control}: {p.detail}" for p in points
                          if p.property == prop]
-                cells += [f"{c} waived: {why}" for c, why in sc.waivers.items()
+                cells += [f"{c} waived: {why}" for c, why in self.waived(seam).items()
                           if CONTROLS[c][0] == prop]
                 if cells:
                     entry.answers[prop] = "; ".join(cells)
@@ -359,4 +412,4 @@ class Gateway:
 
 
 __all__ = ["CONTROLS", "Gateway", "GatewayConfig", "Point", "Runtime", "SeamConfig",
-           "Serves", "UnguardedSeam"]
+           "Serves", "UnguardedSeam", "Waiver"]

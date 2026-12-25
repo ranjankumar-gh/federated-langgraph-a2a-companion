@@ -5,8 +5,9 @@ workload = "claims"
 ownership = "../../ownership.toml"
 
 # Meridian's policy for an outbound seam: what it must carry before it may start. A
-# seam's [seams.<name>.waive] table lets it off one control, with the reason a reviewer
-# reads; anything missing and not waived stops the gateway at start.
+# seam's [seams.<name>.waive.<control>] table lets it off one control: the reason a
+# reviewer reads, who accepted the gap, and the day it ends. Anything missing and not
+# waived, or waived without all three, stops the gateway at start.
 requires = ["contract", "trust", "chain", "revocation", "ingress", "ledger", "breaker",
             "receipts", "budget", "evidence"]
 
@@ -26,6 +27,12 @@ expects = "payments.toml"
 url = "http://finance.meridian.test/"
 grant = { skills = ["pay_claim"], also = ["approved", "approval"], hops = 0 }
 
-[seams.payments.waive]
-budget = "Finance states no price per payment; Claims pays the claim, not the call"
-evidence = "Finance's terms state none; the payment ledger is Finance's book of record"
+[seams.payments.waive.budget]
+reason = "Finance states no price per payment; Claims pays the claim, not the call"
+accepted_by = "manager:mgr-204"  # who bears the loss if it's wrong
+until = 2028-08-01  # from this day the gateway doesn't start without a new one
+
+[seams.payments.waive.evidence]
+reason = "Finance's terms state none; the payment ledger is Finance's book of record"
+accepted_by = "manager:mgr-204"
+until = 2028-08-01

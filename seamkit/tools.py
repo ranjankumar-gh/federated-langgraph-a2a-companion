@@ -42,11 +42,14 @@ def remote_skill_tool(partner: PartnerConnection, skill_id: str, owner: str,
                       filtered: bool = True,
                       breaker: SeamBreaker | None = None,
                       receipts: Receipts | None = None,
-                      authority: Callable[[], str] = lambda: "") -> StructuredTool:
+                      authority: Callable[[], str] = lambda: "",
+                      keep: Callable[[RemoteAgentNode], None] = lambda node: None,
+                      ) -> StructuredTool:
     """`rules` are the caller's (Chapter 8); without them every output the partner
     promises gets the rule its type gives it, so every string is text and withheld.
     `breaker` is the caller's own on this skill (Chapter 14): while it is open, the
-    tool answers BreakerOpen at once and sends nothing."""
+    tool answers BreakerOpen at once and sends nothing. `keep` is handed the node the
+    tool calls through, so whoever built it can look at its parts (v1.1)."""
     if why := partner.refuses(skill_id):  # the card trust policy decides, not the card
         raise CardUntrusted(skill_id, why)
     skill = next(s for s in partner.card.skills if s.id == skill_id)  # as fetched
@@ -62,6 +65,7 @@ def remote_skill_tool(partner: PartnerConnection, skill_id: str, owner: str,
                     rules=held)
     node = RemoteAgentNode(seam, partner, log, authority, breaker=breaker,
                            receipts=receipts)
+    keep(node)
 
     async def call(**kwargs: Any) -> dict[str, Any]:
         # Chapter 12: inside a partner's run, the key is derived from the key of the

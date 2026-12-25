@@ -308,7 +308,7 @@ async def assemble(clock: Clock, hub: bool = False) -> Assembled:
         KEYS["claims"], "claims", issuer.run_chain, partial(run_chain_id, issuer),
         MERIDIAN_TRUST, HUB_POLICY if hub else MERIDIAN_POLICY, keys, os.urandom(32),
         RATES, ReceiptLog(), CostLedger(), claims_records.append,
-        gate=partial(ResumeGate, issuer=issuer)))
+        gate=partial(ResumeGate, issuer=issuer), now=clock))
     clients = {seam: in_process_http(sc.url, apps[sc.expects.owner], "claims")
                for seam, sc in claims_cfg.seams.items()}
     for seam, client in clients.items():
