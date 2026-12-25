@@ -72,6 +72,7 @@ from seamkit.remote import (
     SeamSpec,
     connect,
 )
+from seamkit.revocation import checked
 from seamkit.server import Countersigner, a2a_app
 from seamkit.tools import remote_skill_tool
 from seamkit.trust import PartnerTrust
@@ -211,7 +212,9 @@ class Runtime:
     key: Ed25519PrivateKey  # signs the owner's links and its half of every receipt
     kid: str
     # Outbound: an owner that serves and sends on nothing leaves these as they are
-    root: Callable[[], Chain] = field(default=lambda: ())  # links are minted under it
+    # Links are minted under it. An owner that passes a chain on wraps it in `checked`,
+    # Chapter 7's onward act point; one that mints the root itself has its gate
+    root: Callable[[], Chain] = field(default=lambda: ())
     authority: Callable[[], str] = field(default=lambda: "")  # a ledger entry's chain id
     trust: Mapping[str, PartnerTrust] = field(default_factory=dict)  # by owner
     policy: CrossingPolicy = NO_CROSSING  # the data-class policy
@@ -224,9 +227,6 @@ class Runtime:
     # The owner's resume gate (Chapters 7 and 10), a FilteredNode subclass; None sends
     # with FilteredNode alone, which re-checks nothing before reusing a recorded task.
     gate: Callable[..., FilteredNode] | None = None
-    # The onward act point (Chapter 7): re-checks the run's chain before a link is
-    # minted. A caller whose root it mints itself needs none.
-    rechecks: bool = False
     # Inbound: the tenants' issuers this owner's guard verifies, and its list check
     trusts: Mapping[str, Trust] = field(default_factory=dict)
     revoked: RevocationCheck | None = None
@@ -309,6 +309,8 @@ class Gateway:
         """
         serves, rt = self.config.serves, self.runtime
         assert serves is not None, f"{self.config.owner} serves no skill"
+        if rt.revoked is None:  # a guard without a list serves revoked chains (v1.1)
+            raise UnguardedSeam(serves.audience, ["revocation"])
         guarded = {k: kept.pop(k) for k in ("tasks", "holders", "orders", "contexts")
                    if k in kept}
         signs = (Countersigner(rt.key, rt.kid, rt.now) if serves.countersigns
@@ -341,7 +343,9 @@ class Gateway:
             on["chain"] = (f"link for {e.skill}, {sc.grant.hops} hop(s) below"
                            + (f", may pass on {', '.join(onward)}" if onward else ""))
         gated = type(node) not in (FilteredNode, RemoteAgentNode)  # the owner's gate
-        if node is not None and (gated or self.runtime.rechecks):
+        onward_checked = client is not None and isinstance(  # what the client mints under
+            getattr(client.auth, "parent", None), checked)
+        if node is not None and (gated or onward_checked):
             seconds = conn.terms[0].revocation_seconds if conn and conn.terms else None
             on["revocation"] = ("re-checked at every act point"
                                 + (f"; revoked within {seconds} s" if seconds else ""))
