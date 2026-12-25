@@ -128,6 +128,11 @@ def admit(answer: Mapping[str, Any], rules: Mapping[str, IngressRule], seam: str
     return Admitted(update, tags, findings)
 
 
+def own() -> Provenance:
+    """The tag of a field the caller holds itself: no partner's answer wrote it."""
+    return Provenance(seam="", task_id="", release="", kind="value", derived_from=[])
+
+
 def tag(rule: IngressRule, seam: str, task_id: str, release: str) -> Provenance:
     """The tag of a field a partner's answer wrote: its seam, task, release and kind."""
     return Provenance(seam=seam, task_id=task_id, release=release, kind=rule.kind,
@@ -230,7 +235,8 @@ def log_findings(seam: str, task_id: str, findings: list[str]) -> None:
 def derive(tags: Mapping[str, Provenance], *inputs: str,
            closed: bool = False) -> Provenance:
     """The tag of a field computed from `inputs`: text if any input was, unless a
-    closed schema stands between them; derived from every input and its sources."""
+    closed schema stands between them; derived from every input and its sources.
+    An input nobody tagged may be anything, so it counts as text (v1.1)."""
     sources: set[str] = set()
     text = False
     for name in inputs:
@@ -238,7 +244,7 @@ def derive(tags: Mapping[str, Provenance], *inputs: str,
         sources.add(name)
         if tag is not None:
             sources.update(tag["derived_from"])
-            text = text or tag["kind"] == "text"
+        text = text or tag is None or tag["kind"] == "text"
     return Provenance(seam="", task_id="", release="",
                       kind="value" if closed or not text else "text",
                       derived_from=sorted(sources))
@@ -248,14 +254,16 @@ def egress(data: Mapping[str, Any], provenance: Mapping[str, Provenance], owner:
            policy: "CrossingPolicy", seam: str) -> None:
     """Refuse a send carrying partner text, or a class `owner` may not hold.
 
-    A field's classes are its own and those of everything it was derived from.
+    A field's classes are its own and those of everything it was derived from. No tag
+    means "don't send" (v1.1): a step that forgot one looks like a field of our own.
     """
     allowed = policy.allowed.get(owner, frozenset())
     found: list[str] = []
     for name in data:
         tag = provenance.get(name)
         if tag is None:
-            continue  # Claims' own field: Chapter 4's check already classed it
+            found.append(f"{name} has no tag")
+            continue
         if tag["kind"] == "text":
             found.append(f"{name} carries partner text"
                          + (f" from {tag['seam']}" if tag["seam"] else ""))
@@ -263,6 +271,8 @@ def egress(data: Mapping[str, Any], provenance: Mapping[str, Provenance], owner:
                    for f in (name, *tag["derived_from"])}
         found += [f"{name} is derived from {c} data, which may not cross to {owner}"
                   for c in sorted(classes - allowed)]
+        found += [f"{name} is derived from {f}, which has no tag"
+                  for f in tag["derived_from"] if f not in provenance]
     if found:
         raise UntrustedEgress(seam, "; ".join(found))
 
@@ -282,5 +292,5 @@ def _shape(spec: Mapping[str, Any]) -> "Field":
 
 
 __all__ = ["Admitted", "IngressRule", "Kind", "Provenance", "UntrustedEgress", "admit",
-           "clean", "derive", "egress", "log_findings", "merge_provenance", "quote",
+           "clean", "derive", "egress", "log_findings", "merge_provenance", "own", "quote",
            "rule_for", "rules_of", "signals", "tag", "withhold"]
