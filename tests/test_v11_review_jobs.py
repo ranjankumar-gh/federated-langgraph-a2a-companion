@@ -20,6 +20,7 @@ from meridian.samples import clean_claim
 from seamkit.drill import Clock
 from seamkit.errors import JobUndone, MadeByAnother, SeamError
 from seamkit.jobs import OrderBook
+from seamkit.revocation import ListUnavailable
 from seamkit.store import FileStore
 from tests.test_ch12_retries import DAY, PAY, Crash, Meridian, handler_of
 from tests.test_ch13_compensation import BEFORE_MERGE, BOOKING, Saga
@@ -237,6 +238,54 @@ async def test_a_step_whose_undo_got_no_answer_is_not_taken_for_done(
     assert saga.booking().cancelled is not None
     with pytest.raises(JobUndone):
         await graph.ainvoke(BEFORE_MERGE, thread("two"))
+
+
+# D7: refused at the door ----------------------------------------------------------------
+
+@pytest.mark.parametrize("release, later", [
+    ("2026.14", 60.0), ("2026.14", DAY + 60), ("2026.11", 60.0)])
+async def test_an_order_refused_at_the_door_can_be_made_later(
+        clock: Clock, release: str, later: float) -> None:
+    """Finance's guard answers 403, because it could not pull Meridian's list. Nothing
+    was done, so the order is as good as new, whatever Finance promises about keys."""
+    meridian = office(clock, release)
+    graph = await meridian.graph()
+    [source] = meridian.finance.sources.values()
+    fetch = source.fetch
+
+    def down() -> Any:
+        raise ListUnavailable("down")
+
+    source.fetch = down
+    assert await run(graph, "d") == "PartnerRejected"
+    assert meridian.finance.paid == []
+    source.fetch = fetch
+    clock.advance(later)
+    assert await run(graph, "d", None) == PAID
+
+
+def test_a_refusal_does_not_forget_what_another_run_sent() -> None:
+    """One run's order is refused at the door. Before it heard so, another run had sent
+    the same order, and that one's answer is lost."""
+    book = OrderBook()
+    book.write("k")
+    book.leaves("k", T0)
+    book.leaves("k", T0 + 1)
+    book.never_left("k")
+    assert book.may_have_left("k")
+    book.never_left("k")  # both were refused
+    assert not book.may_have_left("k")
+
+
+def test_a_refusal_does_not_forget_what_an_earlier_process_sent(
+        clock: Clock, tmp_path: Path) -> None:
+    store = FileStore(tmp_path / "c.db")
+    OrderBook(store.rows("orders")).leaves("k", clock())
+    book = OrderBook(store.rows("orders"))  # a restart
+    book.leaves("k", clock() + 5)
+    book.never_left("k")
+    assert book.may_have_left("k") and book.first("k", clock() + 9) == clock()
+    store.close()
 
 
 def test_what_was_undone_outlives_a_restart(tmp_path: Path) -> None:

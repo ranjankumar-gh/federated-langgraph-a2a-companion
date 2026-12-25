@@ -856,11 +856,9 @@ class RemoteAgentNode:
             dict(data), role=Role.ROLE_USER,
             context_id=(link or {}).get("context_id") or None,
             task_id=(link or {}).get("task_id") or None)
-        first = False
         if key:  # the sender chooses a message's id; ours is the ledger's key
             message.message_id = key
             if self.seam.commits:  # in the book before it is on the wire
-                first = not self.orders.has_left(key)
                 self.orders.leaves(key, seamkit.ledger.CLOCK())
         # A2A messages carry no skill field; the skill id travels in metadata.
         message.metadata.update({"skill": self.seam.skill})
@@ -876,8 +874,12 @@ class RemoteAgentNode:
                 self.traces[key] = parent  # the ledger entry keeps it
             try:
                 return await self._exchange(message, data, key)
-            except DelegationRefused:  # here or at the partner's door: no task was opened
-                if first and key:
+            except (DelegationRefused, PartnerRejected) as exc:
+                # Refused here, or at the partner's door (a 403): no task was opened.
+                # A refusal by the partner's handler may be about a task that was.
+                if key and self.seam.commits and (
+                        isinstance(exc, DelegationRefused)
+                        or isinstance(exc.__cause__, A2AClientError)):
                     self.orders.never_left(key)
                 raise
 

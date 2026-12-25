@@ -46,6 +46,8 @@ class OrderBook:
     orders: MutableMapping[str, float] = field(default_factory=dict)
     # key -> the task that did the job, from when its compensation is about to be sent
     undone: MutableMapping[str, str] = field(default_factory=dict)
+    # key -> its sends that nobody refused, if this process made the first of them
+    out: dict[str, int] = field(default_factory=dict)
 
     def write(self, key: str) -> None:
         self.orders.setdefault(key, NOT_YET)
@@ -53,11 +55,19 @@ class OrderBook:
     def leaves(self, key: str, now: float) -> None:
         """The request is about to go out: from here on it may have arrived."""
         if not self.has_left(key):
-            self.orders[key] = now
+            self.orders[key], self.out[key] = now, 0
+        if key in self.out:
+            self.out[key] += 1
 
     def never_left(self, key: str) -> None:
-        """The first send of this key was refused before anything was done with it."""
-        self.orders[key] = NOT_YET
+        """One send of this key was refused before anything was done with it. The key is
+        free again only if every send of it was: another run may have sent it too, and
+        an earlier process may have."""
+        if key in self.out:
+            self.out[key] -= 1
+            if not self.out[key]:
+                self.orders[key] = NOT_YET
+                del self.out[key]
 
     def has_left(self, key: str) -> bool:
         """A send of this key is on record here."""

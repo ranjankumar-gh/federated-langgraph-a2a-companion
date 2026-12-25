@@ -142,31 +142,6 @@ async def test_a_resend_counts_the_window_from_the_first_send(clock: Clock) -> N
     assert len(meridian.finance.paid) == 1, first
 
 
-@pytest.mark.parametrize("release, later", [
-    ("2026.14", 60.0), ("2026.14", DAY + 60), ("2026.11", 60.0)])
-async def test_an_order_refused_at_the_door_can_be_made_later(
-        clock: Clock, release: str, later: float) -> None:
-    """Finance's guard refuses the order (403: it could not pull Meridian's revocation
-    list). Nothing was done. Once the list is back, the claim must be paid."""
-    meridian = Meridian(clock, release=release)
-    graph = await meridian.graph()
-    source = meridian.finance.sources
-    [one] = source.values()
-    fetch = one.fetch
-
-    def down() -> Any:
-        from seamkit.revocation import ListUnavailable
-        raise ListUnavailable("down")
-
-    one.fetch = down
-    said = await pays(graph, "d")
-    assert said.startswith("PartnerRejected") and meridian.finance.paid == [], said
-    one.fetch = fetch
-    clock.advance(later)
-    said = await pays(graph, "d", None)
-    assert said == PAID, said
-
-
 # Ordinary work after something went wrong ----------------------------------------------
 
 # Restores ------------------------------------------------------------------------------
