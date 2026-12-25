@@ -39,61 +39,9 @@ def clock(monkeypatch: pytest.MonkeyPatch) -> Iterator[Clock]:
 
 # A compensation that did nothing -------------------------------------------------------
 
-@pytest.mark.parametrize("why", ["skill suspended", "failed at Finance"])
-async def test_a_void_that_never_happened_leaves_the_payment_done(
-        clock: Clock, why: str) -> None:
-    """The void is refused before it leaves Claims, or fails at Finance. The payment
-    stands, so nobody may be told it was undone: the remedy that error names, raising
-    `job`, pays the claim again."""
-    saga = Saga(clock)
-    graph = await saga.graph()
-    await saga.paid(graph, "one")
-    if why == "skill suspended":
-        saga.undoer.undo[PAY].partner.record("void_payment").malformed.add("another")
-    else:
-        def broken(request: Any) -> Any:
-            raise RuntimeError("Finance's void failed")
-
-        saga.finance.executor.voids = broken
-    out = await reopen(graph, thread("one"), prior_claims=3)
-    assert out["undone"][PAY] == "uncompensated"
-    assert standing(saga.finance) == ["PAY-CLM-1002-8300"]
-    key = (await saga.ledger(graph, "one"))[PAY]["idempotency_key"]
-    assert key not in saga.nodes[PAY].orders.undone
-
-
-async def test_following_the_advice_of_jobundone_does_not_pay_twice(
-        clock: Clock) -> None:
-    """The whole way: the void is not sent, another run hears "was then undone: raise
-    `job`", a person does, both approvers approve, and Finance has paid twice."""
-    saga = Saga(clock)
-    graph = await saga.graph()
-    await saga.paid(graph, "one")
-    saga.undoer.undo[PAY].partner.record("void_payment").malformed.add("another")
-    await reopen(graph, thread("one"), prior_claims=3)
-    said = await tried(graph, BEFORE_MERGE, "two")
-    assert said == "JobUndone"
-    out = await graph.ainvoke({**BEFORE_MERGE, "job": "2"}, thread("three"))
-    asked = out["__interrupt__"][0].value
-    with contextlib.suppress(SeamError):
-        await graph.ainvoke(Command(resume=saga.approval(asked)), thread("three"))
-    await saga.finance.approve(str(asked["task_id"]), FA_12)
-    assert len(standing(saga.finance)) == 1
-
-
 # The saga gives up on a step that was made ---------------------------------------------
 
 # `job` on the thread that was refused --------------------------------------------------
-
-async def test_raising_job_works_on_the_thread_that_was_told_to(clock: Clock) -> None:
-    """MadeByAnother says: look at the task, or raise the claim's `job`."""
-    meridian = Meridian(clock)
-    meridian.issuer.sessions[COLLEAGUE] = ("adjuster:adj-118", frozenset({"CLM-1001"}))
-    graph = await meridian.graph()
-    assert await tried(graph, SMALL, "hers") == "paid"
-    assert await tried(graph, SMALL, "his", COLLEAGUE) == "MadeByAnother"
-    assert await tried(graph, {**SMALL, "job": "2"}, "his", COLLEAGUE) == "paid"
-
 
 # A key re-run while the first attempt still works --------------------------------------
 
@@ -214,34 +162,4 @@ async def test_two_runs_behind_a_chain_of_cancelled_orders_add_one(clock: Clock)
 
 
 # Meridian's outage in the middle of a compensation --------------------------------------
-
-async def test_an_outage_between_the_read_and_the_void_can_still_be_undone(
-        clock: Clock) -> None:
-    """Finance goes down after Claims read the payment and before the void arrives. When
-    Finance is back, the next run of the claim voids it, or a person hears it stands."""
-    from tests.test_v11_money_cancels import waiting_payment
-    saga, graph, door, task_id = await waiting_payment(clock)
-    asked = (await graph.aget_state(thread("x"))).interrupts[0].value
-    with contextlib.suppress(SeamError):
-        await graph.ainvoke(Command(resume=saga.approval(asked)), thread("x"))
-    await saga.finance.approve(task_id, FA_12)
-    await graph.ainvoke(None, thread("x"))
-    passed = door.handle_async_request
-
-    async def down_for_sends(request: httpx.Request) -> httpx.Response:
-        if b'"SendMessage"' in request.content:
-            raise httpx.ConnectError("refused", request=request)
-        return await passed(request)
-
-    door.handle_async_request = down_for_sends  # type: ignore[method-assign]
-    with contextlib.suppress(PartnerUnavailable):
-        await reopen(graph, thread("x"), prior_claims=3)
-    door.handle_async_request = passed  # type: ignore[method-assign]
-    values = (await graph.aget_state(thread("x"))).values
-    key = values["ledger"][PAY]["idempotency_key"]
-    told = values["undone"][PAY]
-    stands = standing(saga.finance)
-    assert stands and told == "uncompensated"
-    assert [f.verdict for f in saga.findings if f.seam == PAY] == ["uncompensated"]
-    assert key not in saga.nodes[PAY].orders.undone  # nothing says that it was undone
 

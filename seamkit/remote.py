@@ -657,8 +657,12 @@ class RemoteAgentNode:
         """Refuse a job that was done and then undone; `task_id` asks of one task only."""
         undone = self.orders.undone.get(key, "")
         if undone and task_id in ("", undone):
-            raise JobUndone(self.seam.name, f"task {undone} did this job, and was then "
-                            "undone: a person raises `job` to order it again", undone)
+            how = ("was then undone" if key in self.orders.confirmed else
+                   "may or may not have been undone: a person looks at that task first")
+            raise JobUndone(self.seam.name, f"task {undone} did this job, and {how}. To "
+                            "order it again, a person raises `job` on a new thread. That "
+                            "orders every step of the claim again, so none may still "
+                            "stand, a payment least of all", undone)
 
     def same_request(self, task: Task, sending: Mapping[str, Any]) -> Task:
         """The task a key opened, if it was opened for what this claim asks now."""
@@ -721,7 +725,8 @@ class RemoteAgentNode:
         if state in NOTHING_DONE:
             return task
         raise MadeByAnother(self.seam.name, "the job was already ordered under another "
-                            f"person: task {task.id} is {state}", task.id)
+                            f"person: task {task.id} is {state}. A person looks at "
+                            "it, or raises `job` on a new thread", task.id)
 
     async def tasks(self) -> list[Task]:
         """Every task the partner lists for this caller, page by page: one record."""
@@ -906,9 +911,7 @@ class RemoteAgentNode:
             except (DelegationRefused, PartnerRejected) as exc:
                 # Refused here, or at the partner's door (a 403): no task was opened.
                 # A refusal by the partner's handler may be about a task that was.
-                if key and self.seam.commits and (
-                        isinstance(exc, DelegationRefused)
-                        or isinstance(exc.__cause__, A2AClientError)):
+                if key and self.seam.commits and unsent(exc):
                     self.orders.never_left(key)
                 raise
 
@@ -1033,6 +1036,17 @@ class RemoteAgentNode:
                                   trace_id=current_trace_id(), **result)
 
         return finish
+
+
+def unsent(exc: SeamError) -> bool:
+    """Was the send refused on our side, or at the partner's door (a 403), before
+    anything was done with it? An error that names a task came later."""
+    if exc.task_id:
+        return False
+    if isinstance(exc, PartnerRejected):
+        return isinstance(exc.__cause__, A2AClientError)
+    return isinstance(exc, (CardUntrusted, ContractBreach, BehaviourDrift, BudgetSpent,
+                            BreakerOpen, UntrustedEgress, DelegationRefused))
 
 
 def sent_at(entry: LedgerEntry, timeout: float) -> float:

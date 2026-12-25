@@ -14,7 +14,7 @@ book already may have been made, whoever finds it: it is asked about, never simp
 """
 
 import uuid
-from collections.abc import Mapping, MutableMapping
+from collections.abc import Callable, Mapping, MutableMapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -46,8 +46,16 @@ class OrderBook:
     orders: MutableMapping[str, float] = field(default_factory=dict)
     # key -> the task that did the job, from when its compensation is about to be sent
     undone: MutableMapping[str, str] = field(default_factory=dict)
+    # The keys in `undone` whose compensation the partner has answered: it is undone. For
+    # any other, a person has to look at the task
+    confirmed: MutableMapping[str, bool] = field(default_factory=dict)
     # key -> its sends that nobody refused, if this process made the first of them
     out: dict[str, int] = field(default_factory=dict)
+
+    @classmethod
+    def kept(cls, rows: Callable[[str], MutableMapping[Any, Any]]) -> "OrderBook":
+        """The book in a file: `rows` is a FileStore's."""
+        return cls(rows("orders"), rows("undone"), rows("confirmed"))
 
     def write(self, key: str) -> None:
         self.orders.setdefault(key, NOT_YET)
@@ -82,9 +90,15 @@ class OrderBook:
         """A compensation of this job is about to go out: from now on it may be undone."""
         self.undone[key] = task_id
 
+    def was_undone(self, key: str) -> None:
+        """The partner says that the compensation did its work."""
+        self.confirmed[key] = True
+
     def stands(self, key: str) -> None:
-        """The partner refused to undo it: the job is still done."""
-        self.undone.pop(key, None)
+        """Nothing undid it: the compensation never left, or came to nothing at the
+        partner. The job is still done, unless another run's compensation undid it."""
+        if key not in self.confirmed:
+            self.undone.pop(key, None)
 
     def first(self, key: str, otherwise: float) -> float:
         """When the first send can have left: the earliest anybody here knows of."""

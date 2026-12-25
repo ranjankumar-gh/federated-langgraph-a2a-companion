@@ -36,13 +36,21 @@ from seamkit.delegation import DelegationAuth, Grant, run_value, run_values
 from seamkit.errors import (
     DelegationRefused,
     PartnerFailed,
+    PartnerRejected,
     PartnerUnavailable,
     SeamError,
 )
 from seamkit.ingress import DETAIL_MAX_CHARS, quote
-from seamkit.ledger import TERMINAL, LedgerEntry, compensation, observe, state_name
+from seamkit.ledger import (
+    TERMINAL,
+    LedgerEntry,
+    compensation,
+    observe,
+    state_name,
+    unanswered,
+)
 from seamkit.reconcile import Finding, log_finding, not_found
-from seamkit.remote import PartnerConnection, RemoteAgentNode
+from seamkit.remote import NOTHING_DONE, PartnerConnection, RemoteAgentNode, unsent
 from seamkit.cards import card_digest
 
 HOUR = 3600
@@ -215,15 +223,29 @@ class Compensator:
         asked = {"claim_id": state["claim_id"], "task": forward["task_id"],
                  "ledger": {node.seam.name: undo}}
         orders = self.forward[step.seam].orders if step.seam in self.forward else None
+        done = forward["idempotency_key"]
+        # An earlier pass, or an earlier process, may have sent it already
+        first = undo["state"] == "intended" and not (orders and done in orders.undone)
         if orders:  # before it is sent: no other run may take the step for done
-            orders.undo(forward["idempotency_key"], forward["task_id"])
+            orders.undo(done, forward["task_id"])
         try:
             update = await node(asked)  # Chapter 12's retry, under the derived key
         except SeamError as exc:  # no answer, or refused before it left Claims
+            if unsent(exc):
+                if orders and first:
+                    orders.stands(done)
+            elif isinstance(exc, PartnerRejected) and undo["state"] == "intended":
+                # An error from the partner's handler: ask again under the same key, and
+                # its task says what came of it
+                return {"ledger": {node.seam.name: unanswered(undo)}}
             return self.settle(step, key, "uncompensated", forward, undo,
                                detail=f"{type(exc).__name__}: {exc.detail}")
         seen: LedgerEntry = update["ledger"][node.seam.name]
         ledger = {"ledger": {node.seam.name: seen}}
+        if orders and seen["state"] == "completed":
+            orders.was_undone(done)
+        if orders and seen["state"] in NOTHING_DONE:  # refused, or failed: it stands
+            orders.stands(done)
         if seen["state"] == "completed":
             owed = float(update.get("owed", 0.0))
             residue = str(update.get("residue", ""))
@@ -231,8 +253,6 @@ class Compensator:
             detail = f"owed {owed:,.0f}; {residue}" if verdict == "residue" else ""
             return {**ledger, **self.settle(step, key, verdict, forward, seen, detail)}
         if seen["state"] == "rejected":  # the partner's answer: never asked again
-            if orders:
-                orders.stands(forward["idempotency_key"])
             return {**ledger, **self.settle(step, key, "refused", forward, seen,
                                             await self.reason(node, seen))}
         if seen["state"] in TERMINAL:
