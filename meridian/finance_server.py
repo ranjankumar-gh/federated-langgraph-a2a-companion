@@ -124,6 +124,9 @@ TERMS = {"2026.10": FINANCE_TERMS, "2026.11": FINANCE_TERMS_2026_11,
 TWO_PARTY = frozenset({"2026.12", "2026.12.1", "2026.13", "2026.14", "2026.15"})
 TWO_PARTY_OVER = 2_500.0
 
+# Where Finance may ring about a payment (v1.1): Claims' receiver, and nowhere else.
+PUSH_ADDRESSES = {"meridian": ("http://claims.example.test/push",)}
+
 
 @dataclass(frozen=True)
 class Backup:
@@ -230,7 +233,7 @@ class FinancePartner:
             own="finance" if self.addressed else "", now=self.now, voids=self._void)
         # One push config store across releases, like the task store; the inbox rings
         # through the same sender, because a write from outside a request pushes nothing
-        self.pushing = push_sender(self.push) if self.push else None
+        self.pushing = push_sender(self.push, PUSH_ADDRESSES) if self.push else None
         self.executor.push = self.pushing[1] if self.pushing else None
         # The guard's task bindings outlive any one release's app.
         self.bound: dict[str, tuple[str, str]] = {}

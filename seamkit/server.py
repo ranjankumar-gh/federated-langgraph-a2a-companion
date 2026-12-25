@@ -30,6 +30,7 @@ from collections.abc import AsyncGenerator, Callable, Mapping, MutableMapping, S
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from typing import Any, cast
+from urllib.parse import unquote, urlsplit
 
 import httpx
 from a2a.server.context import ServerCallContext
@@ -65,6 +66,7 @@ from a2a.types import (
     SendMessageRequest,
     Task,
     TaskArtifactUpdateEvent,
+    TaskPushNotificationConfig,
     TaskStatus,
     TaskStatusUpdateEvent,
 )
@@ -132,11 +134,58 @@ def agent_card(name: str, url: str, release: str, skills: Mapping[str, str],
     )
 
 
-def push_sender(http: httpx.AsyncClient) -> tuple[
-        InMemoryPushNotificationConfigStore, PushNotificationSender]:
-    """The SDK's push config store and sender: one POST per event, no retry."""
-    configs = InMemoryPushNotificationConfigStore()
-    return configs, BasePushNotificationSender(http, configs)
+def under(url: str, agreed: str) -> bool:
+    """Whether `url` is the agreed address or a path below it, and nothing cleverer: the
+    same scheme, host and port, and no path that could climb back out of it."""
+    try:
+        asked, base = urlsplit(url), urlsplit(agreed)
+    except ValueError:
+        return False
+    path = unquote(asked.path)
+    root = base.path.rstrip("/")
+    return ((asked.scheme, asked.netloc) == (base.scheme, base.netloc)
+            and (asked.path == root or asked.path.startswith(root + "/"))
+            and "\\" not in path and not {".", ".."} & set(path.split("/")))
+
+
+class AgreedAddresses(InMemoryPushNotificationConfigStore):
+    """A push config store that takes only addresses agreed with the task's customer.
+
+    A partner that posts to any address it is handed can be sent anywhere, its own
+    network included. So the addresses are settled beforehand, like the issuer it pins.
+    The check sits in the store because every way to leave an address ends here.
+    """
+
+    def __init__(self, agreed: Mapping[str, Sequence[str]]) -> None:
+        super().__init__()
+        self.agreed = agreed
+
+    async def set_info(self, task_id: str, notification_config: TaskPushNotificationConfig,
+                       context: ServerCallContext) -> TaskPushNotificationConfig:
+        verified = verified_of(context)
+        tenant = verified.tenant if verified else ""
+        if not any(under(notification_config.url, a) for a in self.agreed.get(tenant, ())):
+            raise InvalidParamsError(message="the push address is not one agreed with "
+                                             f"{tenant or 'an unknown caller'}")
+        return await super().set_info(task_id, notification_config, context)
+
+    async def rings(self, url: str) -> bool:
+        """The same question when it is rung: an agreement may have ended meanwhile."""
+        return any(under(url, a) for held in self.agreed.values() for a in held)
+
+
+def push_sender(http: httpx.AsyncClient, agreed: Mapping[str, Sequence[str]] | None,
+                ) -> tuple[InMemoryPushNotificationConfigStore, PushNotificationSender]:
+    """The SDK's push config store and sender: one POST per event, no retry.
+
+    `agreed` names, per customer, the addresses that may be rung (v1.1). None takes any
+    address, and is for a stub alone, which has no customers to tell apart.
+    """
+    if agreed is None:
+        configs = InMemoryPushNotificationConfigStore()
+        return configs, BasePushNotificationSender(http, configs)
+    kept = AgreedAddresses(agreed)
+    return kept, BasePushNotificationSender(http, kept, push_url_validator=kept.rings)
 
 
 @dataclass

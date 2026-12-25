@@ -257,7 +257,7 @@ class StubPartner:
         self.executor = StubExecutor([*self.recording.exchanges, *self.scripted],
                                      self.script)
         self.store = InMemoryTaskStore()
-        pushes = push_sender(self.push) if self.push else None
+        pushes = push_sender(self.push, None) if self.push else None
         self.configs: InMemoryPushNotificationConfigStore | None = None
         self.sender: PushNotificationSender | None = None
         if pushes:

@@ -169,6 +169,10 @@ AGREEMENTS = {"meridian": {"estimate_repair", "estimate_history", "book_repair",
                           "cancel_booking"},
               "insurer-b": {"estimate_repair", "estimate_history"}}
 
+# Where each insurer agreed to be rung about its tasks (v1.1). Northgate posts nowhere
+# else, whatever a push config says. Real ones are HTTPS.
+PUSH_ADDRESSES = {"meridian": ("http://claims.example.test/push",)}
+
 # Repairs booked on Northgate's network: which shop has the car, and which parts.
 BOOKINGS: dict[str, dict[str, tuple[str, list[str]]]] = {
     "meridian": {"CLM-1001": ("SHOP-3", ["bumper", "door"]),
@@ -533,7 +537,8 @@ class NorthgatePartner:
         inner = a2a_app(self.card, self.executor, [
             key_set_route(KEY_SET_PATH,
                           {NORTHGATE_KID: NORTHGATE_SIGNING_KEY.public_key()})],
-            push=push_sender(self.push) if self.push else None, now=self.now,
+            push=push_sender(self.push, PUSH_ADDRESSES) if self.push else None,
+            now=self.now,
             countersign=signs)
         self.handler = inner.state.handler
         self.guard = Guard(inner, "northgate", TRUSTS, now=self.now,
