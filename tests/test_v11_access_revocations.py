@@ -110,4 +110,4 @@ def test_the_file_holds_no_session(tmp_path: Path) -> None:
     kept = tmp_path / "revocations.json"
     MeridianIssuer(now=Clock(T0), kept=RevocationFile.create(kept)).revoke(ADJUSTER, T0)
     assert ADJUSTER in kept.read_text(encoding="utf-8")
-    assert ADJUSTER_SESSION not in kept.read_text(encoding="utf-8")
+    assert str(ADJUSTER_SESSION) not in kept.read_text(encoding="utf-8")

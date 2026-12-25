@@ -22,7 +22,16 @@ from dataclasses import dataclass, field
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from seamkit.approval import Approval, sign_approval
-from seamkit.delegation import CANCEL, Chain, Grant, Link, Trust, chain_id, run_value, sign
+from seamkit.delegation import (
+    CANCEL,
+    Chain,
+    Grant,
+    Link,
+    Trust,
+    chain_id,
+    run_value,
+    sign,
+)
 from seamkit.errors import DelegationRefused
 from seamkit.revocation import (
     Kept,
@@ -46,27 +55,51 @@ KEYS: dict[str, Ed25519PrivateKey] = {
 MERIDIAN = Trust("meridian", ISSUER, {o: k.public_key() for o, k in KEYS.items()})
 MERIDIAN_TRUSTS: Mapping[str, Trust] = {ISSUER: MERIDIAN}
 
-ADJUSTER_SESSION = "session-adj-117"
+
+@dataclass(frozen=True, eq=False)
+class Session:
+    """Whose run it is: a bearer token, in the one form a run's config may carry (v1.1).
+
+    LangGraph copies every plain string of a run's `configurable` into the metadata of
+    its checkpoints, and no object. So the token travels in one. It equals its token, to
+    be looked up by, and it doesn't show it to a log that prints the config; `str` gives
+    it up, for the Authorization header.
+    """
+
+    token: str = field(repr=False)
+
+    def __str__(self) -> str:
+        return self.token
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, Session | str) and str(self) == str(other)
+
+    def __hash__(self) -> int:
+        return hash(self.token)
+
+
+ADJUSTER_SESSION = Session("session-adj-117")
 ADJUSTER = "adjuster:adj-117"
 
-# Chapter 10: two more Claims people, who approve payments but run no claims.
+# Chapter 10: two more Claims people, who approve payments but run no claims, so their
+# sessions go to the issuer alone and never into a run.
 MANAGER_SESSION, MANAGER = "session-mgr-204", "manager:mgr-204"
 LEAD_SESSION, LEAD = "session-lead-031", "lead:tl-031"
 
 # Chapter 12: the reconciliation job's own session. It is nobody's, and it names no
 # claim, so its chain can list a partner's tasks for Claims and read none of them.
-RECONCILER_SESSION, RECONCILER = "session-reconcile", "service:reconciler"
+RECONCILER_SESSION, RECONCILER = Session("session-reconcile"), "service:reconciler"
 
 # Chapter 15: the on-call for Claims' seams, whose session the canaries run under. Her
 # caseload is the reserved golden claim ids and nothing else, so a canary borrows no
 # adjuster's authority and can name no customer's claim.
-CANARY_SESSION, CANARY_ONCALL = "session-canary", "oncall:claims-seams"
+CANARY_SESSION, CANARY_ONCALL = Session("session-canary"), "oncall:claims-seams"
 GOLDEN_CLAIMS = frozenset({"CLM-C01", "CLM-C02", "CLM-C03", "CLM-C04",
                            "CLM-C11", "CLM-C12", "CLM-C13"})
 
 # Chapter 16: Claims' CI pipeline, whose runs send the reserved recording ids to the
 # partner stub and nothing else. Its caseload is those ids, as the canary's is hers.
-CI_SESSION, CI_PIPELINE = "session-ci", "service:claims-ci"
+CI_SESSION, CI_PIPELINE = Session("session-ci"), "service:claims-ci"
 RECORDED_CLAIMS = frozenset(f"CLM-R{n:02d}" for n in range(1, 10))
 
 # Chapter 13: Claims itself, when it undoes a step it took. Not a session: the issuer
@@ -74,7 +107,7 @@ RECORDED_CLAIMS = frozenset(f"CLM-R{n:02d}" for n in range(1, 10))
 COMPENSATOR = "service:compensator"
 
 # The issuer's own records: whose session it is, and which claims she is working.
-SESSIONS: dict[str, tuple[str, frozenset[str]]] = {
+SESSIONS: dict[Session | str, tuple[str, frozenset[str]]] = {
     ADJUSTER_SESSION: (ADJUSTER, frozenset({"CLM-1001", "CLM-1002"})),
     MANAGER_SESSION: (MANAGER, frozenset()),
     LEAD_SESSION: (LEAD, frozenset()),
@@ -110,21 +143,21 @@ CANCEL_LIFETIME = 60.0  # a cancel root's life, if the list does not end it soon
 REVOCATION_URL = "http://idp.meridian.test/revocations"  # where partners pull it
 
 
-def _hashed(session: str) -> str:
+def _hashed(session: Session | str) -> str:
     """A session as the file keeps it: enough to refuse it, not enough to use it."""
-    return hashlib.sha256(session.encode()).hexdigest()
+    return hashlib.sha256(str(session).encode()).hexdigest()
 
 
 @dataclass
 class MeridianIssuer:
     """The token exchange at the root of every Meridian chain."""
 
-    sessions: dict[str, tuple[str, frozenset[str]]] = field(
+    sessions: dict[Session | str, tuple[str, frozenset[str]]] = field(
         default_factory=lambda: dict(SESSIONS))
     key: Ed25519PrivateKey = field(default_factory=lambda: KEYS[ISSUER])
     now: Callable[[], float] = time.time
     exchanges: int = 0
-    _roots: dict[str, Chain] = field(default_factory=dict)
+    _roots: dict[Session | str, Chain] = field(default_factory=dict)
     # Chapter 7: who is revoked (person -> her roots expiring before this are dead),
     # the list that says so, and every root issued, by chain id, for the resume gate.
     revoked: dict[str, float] = field(default_factory=dict)
@@ -151,7 +184,7 @@ class MeridianIssuer:
         self.sessions = {token: who for token, who in self.sessions.items()
                          if _hashed(token) not in self._ended}
 
-    def exchange(self, session: str) -> Chain:
+    def exchange(self, session: Session | str) -> Chain:
         """An adjuster's session in, a root link addressed to Claims out."""
         if session not in self.sessions:
             raise DelegationRefused("claims", "unknown or ended session")
@@ -166,7 +199,7 @@ class MeridianIssuer:
         self.issued[chain_id((root,))] = root
         return (root,)
 
-    def approve(self, session: str, task_id: str, claim: str, amount: float,
+    def approve(self, session: Session | str, task_id: str, claim: str, amount: float,
                 asked: str) -> Approval:
         """Chapter 10: the approver's own session in, a signed approval out.
 
@@ -264,6 +297,10 @@ class MeridianIssuer:
         session = run_value("session")
         if not session:
             raise DelegationRefused("claims", "this run carries no adjuster session")
+        if not isinstance(session, Session) and run_value("checkpoint_ns") is not None:
+            raise DelegationRefused("claims", "the run carries its session as plain "
+                                    "text, which LangGraph copies into every "
+                                    "checkpoint: pass a Session")
         root = self._roots.get(session)
         if root is None or root[0].expires - 60 <= self.now():
             root = self._roots[session] = self.exchange(session)
