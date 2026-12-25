@@ -41,7 +41,7 @@ from meridian.federated import (
 )
 from meridian.finance_server import FINANCE_URL
 from meridian.identity import CLAIMS_ISSUER, KEYS, MeridianIssuer
-from meridian.inprocess import ClaimState, Node, claims_intake
+from meridian.inprocess import ARRIVES, ClaimState, Node, claims_intake
 from meridian.review import Reader, keyword_reader, reviewer
 from meridian.trust import SAGA_TRUST
 from northgate.server import NORTHGATE_URL
@@ -54,6 +54,7 @@ from seamkit.errors import (
     SeamError,
     WaitExpired,
 )
+from seamkit.ingress import own
 from seamkit.jobs import OrderBook
 from seamkit.ledger import LedgerEntry, follow_on
 from seamkit.reconcile import Finding, log_finding
@@ -277,8 +278,10 @@ async def reopen(graph: SagaGraph, config: RunnableConfig,
     snapshot = await graph.aget_state(config)
     ledger: Mapping[str, LedgerEntry] = snapshot.values["ledger"]
     again = follow_on(ledger["fraud_screening"])
+    # The corrected facts are Claims' own, and tagged anew: a tag is for one value (v1.1)
+    tags = {name: own() for name in changed if name in ARRIVES}
     out: dict[str, Any] = await graph.ainvoke(
-        {**changed, "ledger": {"fraud_screening": again}}, config)
+        {**changed, "ledger": {"fraud_screening": again}, "provenance": tags}, config)
     return out
 
 

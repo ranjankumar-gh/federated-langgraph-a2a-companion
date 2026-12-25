@@ -14,6 +14,7 @@ Nothing in this module knows about Meridian: the rules come from the caller's
 expectations, the classes from the caller's crossing policy.
 """
 
+import hashlib
 import json
 import logging
 import re
@@ -62,12 +63,28 @@ class Provenance(TypedDict):
     # Chapter 15: the golden task a canary answer was sent for; such an answer is
     # judged, kept for audit, and never written to claim state
     canary: NotRequired[str]
+    # v1.1: the digest of the value the tag was given for. A later step that writes over
+    # the value and leaves the tag is found out by it
+    digest: NotRequired[str]
 
 
 def merge_provenance(current: Mapping[str, Provenance],
                      update: Mapping[str, Provenance]) -> dict[str, Provenance]:
     """The ClaimState.provenance reducer: a field's latest write brings its tag."""
     return {**current, **update}
+
+
+def value_digest(value: Any) -> str:
+    raw = json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
+    return "sha256:" + hashlib.sha256(raw.encode()).hexdigest()
+
+
+def sealed(state: Mapping[str, Any],
+           tags: Mapping[str, Provenance]) -> dict[str, Provenance]:
+    """The tags that name no value yet, each with the digest of its field's (v1.1). A hub
+    asks after every step, so a tag is bound to what the step that gave it wrote."""
+    return {name: Provenance(**{**tag, "digest": value_digest(state[name])})
+            for name, tag in tags.items() if "digest" not in tag and name in state}
 
 
 @dataclass(frozen=True)
@@ -291,7 +308,8 @@ def egress(data: Mapping[str, Any], provenance: Mapping[str, Provenance], owner:
     """Refuse a send carrying partner text, or a class `owner` may not hold.
 
     A field's classes are its own and those of everything it was derived from. No tag
-    means "don't send" (v1.1): a step that forgot one looks like a field of our own.
+    means "don't send" (v1.1): a step that forgot one looks like a field of our own. So
+    does one that wrote over a tagged field, but the tag's digest is not its value's.
     """
     allowed = policy.allowed.get(owner, frozenset())
     found: list[str] = []
@@ -300,6 +318,8 @@ def egress(data: Mapping[str, Any], provenance: Mapping[str, Provenance], owner:
         if tag is None:
             found.append(f"{name} has no tag")
             continue
+        if tag.get("digest", now := value_digest(data[name])) != now:
+            found.append(f"{name} was written over after it was tagged")
         if tag["kind"] == "text":
             found.append(f"{name} carries partner text"
                          + (f" from {tag['seam']}" if tag["seam"] else ""))
@@ -354,4 +374,5 @@ def _shape(spec: Mapping[str, Any]) -> "Field":
 __all__ = ["Admitted", "IngressRule", "Kind", "Provenance", "UntrustedEgress", "admit",
            "clean", "derive", "egress", "log_findings", "merge_provenance",
            "only_too_long", "own", "quote", "quote_question", "replies_of", "rule_for",
-           "rules_of", "signals", "tag", "unfit_reply", "withhold"]
+           "rules_of", "sealed", "signals", "tag", "unfit_reply",
+           "value_digest", "withhold"]

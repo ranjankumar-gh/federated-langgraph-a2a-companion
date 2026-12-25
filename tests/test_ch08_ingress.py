@@ -29,6 +29,7 @@ from seamkit.ingress import (
     derive,
     rules_of,
     signals,
+    value_digest,
 )
 from seamkit.inventory import inventory_from_graph
 from seamkit.remote import question_of
@@ -239,7 +240,8 @@ async def test_the_tags_survive_the_checkpoint_as_plain_data() -> None:
     tag = values["provenance"]["repair_estimate"]
     assert tag == {"seam": "repair_estimate",
                    "task_id": values["ledger"]["repair_estimate"]["task_id"],
-                   "release": "v7", "kind": "value", "derived_from": []}
+                   "release": "v7", "kind": "value", "derived_from": [],
+                   "digest": value_digest(values["repair_estimate"])}  # v1.1
 
 
 def test_admit_costs_microseconds() -> None:
