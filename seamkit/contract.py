@@ -21,6 +21,7 @@ from pydantic import BaseModel, create_model
 from seamkit.breaker import MODES, BreakerPolicy
 from seamkit.canary import DRIFT_ACTIONS, Band, CanaryPolicy
 from seamkit.costs import CostBudget, budget_of
+from seamkit.ingress import DETAIL_MAX_CHARS, clean, quote
 from seamkit.retry import NO_RETRY, RetryPolicy
 from seamkit.slo import SeamSLO, slo_of
 
@@ -389,8 +390,11 @@ def _kept(have: EvidenceTerms | None, want: EvidenceTerms | None) -> list[str]:
 
 
 def violations(answer: Mapping[str, Any], shapes: Mapping[str, Field]) -> list[str]:
-    """What in a completed task's artifact is not the shape the seam depends on."""
-    return [f"{key} is {answer[key]!r}, not {want}"
+    """What in a completed task's artifact is not the shape the seam depends on.
+
+    The value goes into an error a person, a log or a model reads: cleaned and capped.
+    """
+    return [f"{key} is {quote(repr(clean(answer[key])[0]), DETAIL_MAX_CHARS)}, not {want}"
             for key, want in shapes.items()
             if key in answer and not _conforms(answer[key], want)]
 

@@ -378,6 +378,11 @@ def log_crossing(record: CrossingRecord) -> None:
     crossing_logger.info("seam crossing", extra={"crossing": asdict(record)})
 
 
+def partner_said(exc: Exception) -> str:
+    """A partner's words in an error it answered with: cleaned and capped (v1.1)."""
+    return str(quote(str(exc), DETAIL_MAX_CHARS))
+
+
 def refused(exc: A2AClientError) -> str:
     """The partner guard's reason if this is its 403 refusal; "" for an outage."""
     cause = exc.__cause__
@@ -666,7 +671,7 @@ class RemoteAgentNode:
             raise
         except (A2AClientError, A2AError) as exc:
             self.log(record(error=type(exc).__name__))
-            raise PartnerUnavailable(self.seam.name, str(exc)) from exc
+            raise PartnerUnavailable(self.seam.name, partner_said(exc)) from exc
         self.log(record(state=f"{len(found)} tasks"))
         return found
 
@@ -848,10 +853,10 @@ class RemoteAgentNode:
             self.log(record(error=type(exc).__name__))
             if why := refused(exc):
                 raise PartnerRejected(self.seam.name, why) from exc
-            raise PartnerUnavailable(self.seam.name, str(exc)) from exc
+            raise PartnerUnavailable(self.seam.name, partner_said(exc)) from exc
         except A2AError as exc:
             self.log(record(error=type(exc).__name__))
-            raise PartnerRejected(self.seam.name, str(exc)) from exc
+            raise PartnerRejected(self.seam.name, partner_said(exc)) from exc
         if task is None:
             self.log(record(error="no task"))
             raise MalformedAnswer(self.seam.name, "the partner replied without a task")
@@ -929,10 +934,10 @@ class RemoteAgentNode:
             self.log(record(task_id=task_id, error=type(exc).__name__))
             if why := refused(exc):
                 raise PartnerRejected(self.seam.name, why, task_id) from exc
-            raise PartnerUnavailable(self.seam.name, str(exc), task_id) from exc
+            raise PartnerUnavailable(self.seam.name, partner_said(exc), task_id) from exc
         except A2AError as exc:
             self.log(record(task_id=task_id, error=type(exc).__name__))
-            raise PartnerFailed(self.seam.name, str(exc), task_id) from exc
+            raise PartnerFailed(self.seam.name, partner_said(exc), task_id) from exc
         self.log(record(context_id=task.context_id, task_id=task.id,
                         state=TaskState.Name(task.status.state)))
         return task

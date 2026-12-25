@@ -46,7 +46,8 @@ from seamkit.errors import (
     WaitExpired,
 )
 from seamkit.ledger import TERMINAL, LedgerEntry, observe, state_name
-from seamkit.remote import FilteredNode, terms_digest
+from seamkit.ingress import DETAIL_MAX_CHARS, quote
+from seamkit.remote import FilteredNode, partner_said, terms_digest
 from seamkit.resume import Held, resume_step
 
 logger = logging.getLogger("meridian.resume")
@@ -74,7 +75,8 @@ class ResumeGate(FilteredNode):
                                      task.id)
             if step == "expire" and (
                     ended := await self._withdraw(task.id)) != "completed":
-                raise WaitExpired(name, f"waited on {entry.get('waiting_on')} past "
+                waits_on = quote(entry.get("waiting_on"), DETAIL_MAX_CHARS)
+                raise WaitExpired(name, f"waited on {waits_on} past "
                                   f"{self.seam.wait_seconds:g} s"
                                   + ("" if ended in TERMINAL else
                                      "; its cancel is not confirmed"), task.id)
@@ -136,7 +138,8 @@ class ResumeGate(FilteredNode):
             outcome = "canceled"
         except (A2AClientError, A2AError, DelegationRefused) as exc:
             outcome = type(exc).__name__  # TaskNotCancelableError: already final
-            logger.warning("cancel of %s on %s: %s", task_id, self.seam.name, exc)
+            logger.warning("cancel of %s on %s: %s", task_id, self.seam.name,
+                           partner_said(exc))
         self.log(self._record("cancel", ())(task_id=task_id, state=outcome))
 
     async def _renew(self, task_id: str) -> None:

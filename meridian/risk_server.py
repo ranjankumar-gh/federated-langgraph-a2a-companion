@@ -474,8 +474,8 @@ class RiskPartner:
                 args := self.assistant(state["claim"], seen)) is not None:
             try:
                 seen.append(await tool.ainvoke(args))
-            except SeamError as exc:  # a tool error goes back to the model, as text
-                seen.append({"error": type(exc).__name__, "detail": exc.detail})
+            except SeamError as exc:  # the model hears which error, never its words:
+                seen.append({"error": type(exc).__name__})  # they can be Northgate's
         return {"history_seen": seen}
 
     async def finish_lookups(self) -> None:
