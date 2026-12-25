@@ -52,6 +52,7 @@ from seamkit.delegation import (
     DelegationAuth,
     Grant,
     Guard,
+    Verified,
     as_peer,
     chain_id,
     inbound_chain,
@@ -61,7 +62,7 @@ from seamkit.evidence import Opening, Witness, genuine, shut, signature, witness
 from seamkit.ingress import IngressRule
 from seamkit.receipt import Receipts, digest, nonce_for
 from seamkit.remote import CrossingRecord, connect
-from seamkit.revocation import RevocationSource, checked, checker
+from seamkit.revocation import RevocationSource, checked, checker, still_holds
 from seamkit.server import (
     Countersigner,
     GraphExecutor,
@@ -354,7 +355,7 @@ class RiskPartner:
     def __post_init__(self) -> None:
         sources = (revocation_sources() if self.revocations is None
                    else self.revocations)
-        self.check = checker(sources)
+        self.check, self.sources = checker(sources), sources
         consult = self._consult_northgate if self.assistant else None
         self.meter = (Meter(KEYS["risk"], "risk", RATES, self.now) if self.meters
                       else None)
@@ -366,7 +367,7 @@ class RiskPartner:
         self.executor = GraphExecutor(
             self.graph, "fraud_screening",
             to_input=lambda claim: {"claim": claim},
-            to_artifact=self._artifact, configure=self._configure)
+            to_artifact=self._artifact, configure=self._configure, holds=self._holds)
         self.history_breaker: SeamBreaker | None = None
         # Chapter 16: Risk's own crossing records on its peer seam, which only Risk
         # holds; Claims' records end at Risk.
@@ -423,6 +424,14 @@ class RiskPartner:
         """Risk prunes a closed task's thread 30 days after it closed; the evidence
         store is not the thread."""
         self.checkpointer.delete_thread(context_id)
+
+    def _holds(self, config: RunnableConfig) -> str:
+        """The commit act point (v1.1): may a screening still leave under this chain?"""
+        chain = config["configurable"].get("delegation")
+        if not chain:  # no guard in front (the incident's release): nothing to ask about
+            return "ok"
+        verified = Verified(chain, chain_id(chain), chain[-1].subject, "meridian")
+        return still_holds(verified, self.sources, self.now())
 
     def _configure(self, call: ServerCallContext) -> dict[str, Any]:
         if self.forwards:  # what the incident's client reads and sends on

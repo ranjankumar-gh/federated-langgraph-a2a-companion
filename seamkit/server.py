@@ -517,6 +517,8 @@ class GraphExecutor(AgentExecutor):
 
     `own` is the partner's owner name: a question addressed to "own/..." never
     crosses (Chapter 10). Empty keeps Chapter 3's mapping, where every interrupt does.
+    `holds` is the commit act point (Chapter 7): asked before a result leaves whether
+    the chain it was made under still holds. None asks nothing.
     """
 
     def __init__(self, graph: AnyGraph, name: str,
@@ -525,7 +527,8 @@ class GraphExecutor(AgentExecutor):
                  configure: Callable[[ServerCallContext], dict[str, Any]] = (
                      delegation_config),
                  own: str = "", store: TaskStore | None = None,
-                 now: Callable[[], float] | None = None) -> None:
+                 now: Callable[[], float] | None = None,
+                 holds: Callable[[RunnableConfig], str] | None = None) -> None:
         self.graph, self.name = graph, name
         self.to_input, self.to_artifact = to_input, to_artifact
         self.configure = configure
@@ -534,6 +537,8 @@ class GraphExecutor(AgentExecutor):
         self.push: PushNotificationSender | None = None  # rings from the inbox too
         self.waiting: dict[str, Waiting] = {}  # task -> a question for our own people
         self.held: dict[str, Any] = {}  # task -> an answer waiting on a fresh chain
+        self.holds = holds
+        self.done: dict[str, dict[str, Any]] = {}  # task -> a result waiting on one too
         # The partner's own log of what it was asked: one entry per execution.
         self.received: list[dict[str, Any]] = []
         # Task ids whose execution has ended, finished or paused for an answer.
@@ -574,6 +579,9 @@ class GraphExecutor(AgentExecutor):
                               "credential": headers.get("authorization", ""),
                               "chain": verified.chain_id if verified else "",
                               "subject": verified.subject if verified else ""})
+        if context.task_id in self.done:  # a renewal of a finished run: nothing re-runs
+            await self._deliver(updater, self.done.pop(context.task_id), config)
+            return
         await self._run(updater, run, config)
 
     async def _run(self, updater: TaskUpdater, run: Any,
@@ -596,6 +604,21 @@ class GraphExecutor(AgentExecutor):
                 return
             await updater.requires_input(updater.new_agent_message(  # the caller's
                 [new_data_part(question)]))
+            return
+        await self._deliver(updater, out, config)
+
+    async def _deliver(self, updater: TaskUpdater, out: dict[str, Any],
+                       config: RunnableConfig) -> None:
+        """The run is over and its result is about to leave: the commit act point."""
+        why = self.holds(config) if self.holds else "ok"
+        if why == "revoked":  # final: the result stays here, and nothing renews it
+            await updater.cancel(updater.new_agent_message(
+                [new_data_part({"why": "delegation revoked"})]))
+            return
+        if why != "ok":  # run out, or a list too old to check: kept for a fresh chain
+            self.done[updater.task_id] = out
+            await updater.requires_auth(updater.new_agent_message(
+                [new_data_part({"needs": "delegation", "why": f"chain {why}"})]))
             return
         await updater.add_artifact([new_data_part(self.to_artifact(out))],
                                    name=self.name)
@@ -629,4 +652,5 @@ class GraphExecutor(AgentExecutor):
 
     async def cancel(self, context: RequestContext, queue: EventQueue) -> None:
         assert context.task_id and context.context_id
+        self.done.pop(context.task_id, None)
         await TaskUpdater(queue, context.task_id, context.context_id).cancel()
