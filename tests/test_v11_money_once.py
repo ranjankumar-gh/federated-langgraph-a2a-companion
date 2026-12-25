@@ -142,6 +142,14 @@ async def test_a_second_thread_takes_the_payment_the_first_made(
     assert len(meridian.finance.paid) == 1
 
 
+async def test_runs_on_one_thread_take_turns(clock: Clock) -> None:
+    """The second waits for the first and finds its answer, instead of racing it."""
+    meridian = Meridian(clock, release="2026.11", saver=SlowSaver())
+    graph = await meridian.graph()
+    assert await asyncio.gather(*(pays(graph, "one") for _ in range(3))) == [PAID] * 3
+    assert len(meridian.finance.paid) == 1 and len(meridian.payment_tasks()) == 1
+
+
 async def test_a_person_who_wants_a_second_payment_makes_a_new_job(
         clock: Clock) -> None:
     meridian = Meridian(clock)
