@@ -281,8 +281,9 @@ class Verified:
     subject: str
     tenant: str  # from the pinned root, never from the request
     # v1.1: the guard's record of the task this request opens, called with its id and its
-    # conversation's before any work on it starts; None on a chain no guard is holding a request for
-    opens: Callable[[str, str], None] | None = field(default=None, compare=False, repr=False)
+    # conversation's before any work on it starts; None when the request opens none
+    opens: Callable[[str, str], None] | None = field(
+        default=None, compare=False, repr=False)
     # v1.1: what this chain sees of a task in a list: "all", "bare" (that its workload
     # sent it, and nothing it says) or "" (nothing, not even that it exists)
     sees: Callable[[str], str] | None = field(default=None, compare=False, repr=False)

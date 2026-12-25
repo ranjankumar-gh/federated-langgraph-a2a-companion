@@ -160,11 +160,13 @@ class AgreedAddresses(InMemoryPushNotificationConfigStore):
         super().__init__()
         self.agreed = agreed
 
-    async def set_info(self, task_id: str, notification_config: TaskPushNotificationConfig,
+    async def set_info(self, task_id: str,
+                       notification_config: TaskPushNotificationConfig,
                        context: ServerCallContext) -> TaskPushNotificationConfig:
         verified = verified_of(context)
         tenant = verified.tenant if verified else ""
-        if not any(under(notification_config.url, a) for a in self.agreed.get(tenant, ())):
+        url = notification_config.url
+        if not any(under(url, agreed) for agreed in self.agreed.get(tenant, ())):
             raise InvalidParamsError(message="the push address is not one agreed with "
                                              f"{tenant or 'an unknown caller'}")
         return await super().set_info(task_id, notification_config, context)

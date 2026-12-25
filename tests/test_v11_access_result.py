@@ -88,11 +88,13 @@ async def test_a_result_waits_for_a_fresh_chain_when_this_one_has_run_out() -> N
     context = {"taskId": at.task, "contextId": task.context_id}
     stale = await at.call("SendMessage", message("screen_fraud", data(), **context))
     assert "expired" in refusal(stale)
-    renewed = result(await at.call("SendMessage", message(
-        "screen_fraud", data(), **context), at.fresh()))["task"]
-    assert renewed["status"]["state"] == "TASK_STATE_COMPLETED"
-    [artifact] = renewed["artifacts"]
-    assert "fraud_score" in artifact["parts"][0]["data"]
+    renewed = await at.call("SendMessage", message("screen_fraud", data(), **context),
+                            at.fresh())
+    assert not refusal(renewed)
+    # Read from the store: an answer to a renewal that comes this soon after the pause
+    # can still show the pause.
+    [artifact] = (await at.stored("TASK_STATE_COMPLETED")).artifacts
+    assert "fraud_score" in str(artifact.parts[0].data)
     assert at.runs() == 2  # the order and the renewal: the screening ran once
 
 
