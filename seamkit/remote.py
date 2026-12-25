@@ -121,6 +121,7 @@ from seamkit.receipt import (
 from seamkit.retry import NO_RETRY, RetryPolicy, refuse_retry, retrying
 from seamkit.tracing import current_trace_id, inject, seam_span, trace_id, traceparent
 from seamkit.trust import (
+    UNACCEPTED,
     Gradient,
     PartnerTrust,
     TrackRecord,
@@ -207,6 +208,10 @@ class PartnerConnection:
         digest = self.trust.digest if self.trust else ""
         key = (skill, digest, self.behaviour.get(skill, ""))
         return self.records.setdefault(key, TrackRecord())
+
+    def unaccepted(self, skill: str) -> bool:
+        """Canaries found `skill` answering differently, and nobody has accepted it."""
+        return self.behaviour.get(skill, "").startswith(UNACCEPTED)
 
     def rekey(self, skill: str, behaviour: str, keep: bool = False) -> None:
         """Record `skill` under a new behaviour version, from nothing unless `keep`."""
@@ -768,6 +773,8 @@ class RemoteAgentNode:
     def _observe(self, task_id: str, clean: bool) -> None:
         if self.partner is None:  # a node built only to map an answer
             return
+        if clean and self.partner.unaccepted(self.seam.skill):
+            return  # v1.1: a change earns nothing until a person accepts it
         record = self.partner.record(self.seam.skill)
         # One malformed answer suspends the skill under this card.
         (record.clean if clean else record.malformed).add(task_id)

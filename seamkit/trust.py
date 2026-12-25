@@ -28,6 +28,9 @@ from seamkit.cards import card_digest
 
 trust_logger = logging.getLogger("seamkit.trust")
 
+# How the version of a behaviour that no person has accepted starts (Chapter 15)
+UNACCEPTED = "unaccepted:"
+
 
 @dataclass
 class TrackRecord:
