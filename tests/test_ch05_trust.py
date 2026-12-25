@@ -186,7 +186,7 @@ async def test_an_unproven_skill_may_not_decide_over_its_ceiling() -> None:
                        match="estimate 6,000 is over the 5,000 an unproven "
                              "estimate_repair may decide"):
         await graph.ainvoke(sideswipe(), thread("sideswipe, unproven"))
-    for n in range(19):  # with the sideswipe's clean answer, 20 under this card
+    for n in range(20):  # the refused sideswipe earned nothing (v1.1)
         await graph.ainvoke(clean_claim(), thread(f"clean-{n}"))
     # The same claim number as the clean ones, and another payment: another job
     out = await graph.ainvoke({**sideswipe(), "job": "2"}, thread("sideswipe, proven"))

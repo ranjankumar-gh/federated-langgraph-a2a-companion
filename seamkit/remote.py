@@ -745,14 +745,15 @@ class RemoteAgentNode:
         missing = [key for key in self.seam.receives if key not in answer]
         wrong = ([f"artifact lacks {missing}"] if missing
                  else violations(answer, self.seam.shapes))  # the contract's shapes
-        self._observe(task.id, clean=not wrong)  # the trust gradient's evidence
-        if wrong:
+        if wrong:  # the trust gradient's evidence: a malformed answer counts at once,
+            self._observe(task.id, clean=False)  # a clean one after every check (v1.1)
             raise MalformedAnswer(self.seam.name, "; ".join(wrong), task.id)
         if over := self.partner and self.partner.over_ceiling(self.seam.skill, answer):
             raise CardUntrusted(self.seam.name, over, task.id)
         # The field map: only the keys this seam names reach state, under our names.
         mapped = {ours: answer[theirs] for theirs, ours in self.seam.receives.items()}
         if self.seam.rules is None:  # a seam with no ingress filter (before Chapter 8)
+            self._observe(task.id, clean=True)
             return mapped
         try:
             admitted = admit(mapped, self.seam.rules, self.seam.name, task.id,
@@ -760,6 +761,7 @@ class RemoteAgentNode:
         except MalformedAnswer:  # a refused field is a malformed answer: it counts
             self._observe(task.id, clean=False)
             raise
+        self._observe(task.id, clean=True)
         log_findings(self.seam.name, task.id, admitted.findings)
         return admitted.update  # the tags go beside it, never inside it
 

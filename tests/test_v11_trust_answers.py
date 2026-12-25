@@ -70,3 +70,35 @@ async def test_a_suspended_skills_open_task_is_not_taken(
     with as_run(thread("after")), pytest.raises(CardUntrusted, match="suspended"):
         await node(state)
     assert (await node.read("t-1")).id == "t-1"  # a cancel is still confirmed by a read
+
+
+# C5: only an answer that passed every check earns trust --------------------------------
+
+async def estimating() -> tuple[RemoteAgentNode, PartnerConnection]:
+    conn = (await connect_partners(A2APartners().apps()))[SEAM]
+    return RemoteAgentNode(SEAMS[SEAM], conn, log=lambda r: None), conn
+
+
+async def test_refused_answers_never_make_a_skill_proven() -> None:
+    node, conn = await estimating()
+    for n in range(25):
+        with pytest.raises(CardUntrusted, match="6,000 is over the 5,000"):
+            node._outcome(answer(6_000.0, task_id=f"over-{n}"))
+    assert conn.record(SKILL).clean == set()
+
+
+async def test_the_twentieth_answer_does_not_lift_the_limit_for_itself() -> None:
+    node, conn = await estimating()
+    for n in range(19):
+        node._outcome(answer(3_000.0, task_id=f"clean-{n}"))
+    with pytest.raises(CardUntrusted, match="6,000 is over the 5,000"):
+        node._outcome(answer(6_000.0, task_id="twentieth"))
+    node._outcome(answer(3_000.0, task_id="clean-19"))  # the twentieth that passed
+    assert node._outcome(answer(6_000.0, task_id="next"))["repair_estimate"] == 6_000.0
+
+
+async def test_an_answer_the_filter_refuses_is_malformed_and_never_clean() -> None:
+    node, conn = await estimating()
+    with pytest.raises(MalformedAnswer, match="over its 600"):
+        node._outcome(answer(3_000.0, notes="x" * 700))
+    assert (conn.record(SKILL).clean, conn.record(SKILL).malformed) == (set(), {"t-1"})
