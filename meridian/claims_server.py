@@ -19,7 +19,6 @@ from pathlib import Path
 from typing import Any
 
 from a2a.server.context import ServerCallContext
-from a2a.server.tasks import InMemoryTaskStore
 from a2a.types import AgentCard
 from langgraph.checkpoint.memory import InMemorySaver
 from starlette.applications import Starlette
@@ -31,7 +30,7 @@ from seamkit.delegation import decode, encode
 from seamkit.jobs import OrderBook
 from seamkit.remote import PartnerConnection
 from seamkit.server import GraphExecutor, a2a_app, agent_card
-from seamkit.store import FileSaver, FileStore, FileTaskStore
+from seamkit.store import EndedStays, FileSaver, FileStore, FileTaskStore
 
 CLAIMS_URL = "http://claims.meridian.test/"
 
@@ -63,7 +62,7 @@ def claims_agent(connections: Mapping[str, PartnerConnection],
     graph = build_a2a_graph(connections, FileSaver(store) if store else InMemorySaver(),
                             issuer=issuer, orders=OrderBook(store.rows("orders"))
                             if store else None)
-    tasks = FileTaskStore(store) if store else InMemoryTaskStore()
+    tasks = FileTaskStore(store) if store else EndedStays()
     executor = GraphExecutor(graph, "claim_decision", to_input=dict,
                              to_artifact=claim_artifact, configure=session_of,
                              store=tasks)

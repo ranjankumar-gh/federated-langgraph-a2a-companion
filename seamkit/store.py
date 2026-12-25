@@ -7,7 +7,8 @@ rows in named spaces, and each write is on the disk before the call that made it
 returns. Three things are served from it:
 
 - `rows` gives a dict that writes itself through: keys, stops, payments, orders;
-- `FileTaskStore` is the SDK's in-memory task store, written through;
+- `FileTaskStore` is the SDK's in-memory task store, written through (`EndedStays` is
+  the same without a file);
 - `FileSaver` is LangGraph's in-memory checkpointer, written through.
 
 A file belongs to one process. A second one that opens it is refused at once: two
@@ -28,6 +29,8 @@ from a2a.types import Task
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import ChannelVersions, Checkpoint, CheckpointMetadata
 from langgraph.checkpoint.memory import InMemorySaver
+
+from seamkit.ledger import TERMINAL, state_name
 
 K = TypeVar("K")
 V = TypeVar("V")
@@ -164,8 +167,22 @@ class Rows(dict[K, V]):
         super().clear()
 
 
-class FileTaskStore(InMemoryTaskStore):
-    """The SDK's task store, every saved task in the file under its owner's name."""
+class EndedStays(InMemoryTaskStore):
+    """The SDK's in-memory task store, with one rule: a task that has ended stays so.
+
+    The SDK (1.2.2) keeps its own copy of a task while a message on it is answered, and
+    writes that copy back. If the task ended meanwhile, from the partner's own inbox, a
+    completed payment would read "working" again, or "failed".
+    """
+
+    async def save(self, task: Task, context: ServerCallContext) -> None:
+        held = await self.get(task.id, context)
+        if held is None or state_name(held.status.state) not in TERMINAL:
+            await super().save(task, context)
+
+
+class FileTaskStore(EndedStays):
+    """The task store, every saved task in the file under its owner's name."""
 
     def __init__(self, store: FileStore, space: str = "tasks") -> None:
         super().__init__()
@@ -267,4 +284,4 @@ class FileSaver(InMemorySaver):
         self.file.write(self.space, kept, clear=True)
 
 
-__all__ = ["FileSaver", "FileStore", "FileTaskStore", "Rows"]
+__all__ = ["EndedStays", "FileSaver", "FileStore", "FileTaskStore", "Rows"]
