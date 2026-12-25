@@ -173,10 +173,15 @@ class OwnedFromTheStart(SimpleRequestContextBuilder):
                     params: SendMessageRequest | None = None,
                     task_id: str | None = None, context_id: str | None = None,
                     task: Task | None = None) -> RequestContext:
+        if task_id and not context_id and self._task_store:
+            # A2A 1.0.1, 3.4.3: a follow-up may leave its context out, and it is the
+            # task's own. The SDK (1.2.2) would make up a new one.
+            opened = task or await self._task_store.get(task_id, context)
+            context_id = opened.context_id if opened else None
         made = await super().build(context, params, task_id, context_id, task)
         verified = verified_of(context)
-        if verified and verified.opens and made.task_id:
-            verified.opens(made.task_id)
+        if verified and verified.opens and made.task_id and made.context_id:
+            verified.opens(made.task_id, made.context_id)
         return made
 
 
@@ -352,10 +357,11 @@ def a2a_app(card: AgentCard, executor: AgentExecutor,
     ceiling a caller's message carries reaches the run's config as `ceiling`.
     """
     configs, sender = push or (None, None)
+    store = store or InMemoryTaskStore()
     handler = KeyedHandler(
-        agent_executor=executor, task_store=store or InMemoryTaskStore(),
+        agent_executor=executor, task_store=store,
         agent_card=card, push_config_store=configs, push_sender=sender,
-        request_context_builder=OwnedFromTheStart(),
+        request_context_builder=OwnedFromTheStart(task_store=store),
         windows=key_windows(card), keys={} if keys is None else keys, now=now)
     handler.countersigner = countersign
     handler.meter = meter

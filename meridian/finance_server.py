@@ -235,6 +235,8 @@ class FinancePartner:
         # The guard's task bindings outlive any one release's app.
         self.bound: dict[str, tuple[str, str]] = {}
         self.holders: dict[str, str] = {}
+        self.orders: dict[str, str] = {}
+        self.contexts: dict[str, tuple[str, str, str]] = {}
         self.keys: Keys = {}  # Chapter 12: the key index, kept like the task store
         self.ship(self.release)
 
@@ -247,7 +249,8 @@ class FinancePartner:
                         countersign=self.countersigner)
         self.guard = Guard(inner, "finance", MERIDIAN_TRUSTS, now=self.now,
                            revoked=checker(self.sources), tasks=self.bound,
-                           holders=self.holders)
+                           holders=self.holders, orders=self.orders,
+                           contexts=self.contexts)
         self.app: ASGIApp = self.guard
 
     def backup(self) -> "Backup":

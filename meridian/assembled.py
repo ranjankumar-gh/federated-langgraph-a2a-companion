@@ -279,7 +279,9 @@ async def assemble(clock: Clock, hub: bool = False) -> Assembled:
         revoked=checker(finance.sources), now=clock))
     finance.app = finance_gw.inbound(finance.card, finance.executor,
                                      store=finance.executor.store, keys=finance.keys,
-                                     tasks=finance.bound, holders=finance.holders)
+                                     tasks=finance.bound, holders=finance.holders,
+                                     orders=finance.orders,
+                                     contexts=finance.contexts)
     finance.guard = finance.app  # type: ignore[assignment]
 
     assessors = asyncio.Event()

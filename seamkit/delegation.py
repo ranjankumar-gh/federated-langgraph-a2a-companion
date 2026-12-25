@@ -269,9 +269,9 @@ class Verified:
     chain_id: str
     subject: str
     tenant: str  # from the pinned root, never from the request
-    # v1.1: the guard's record of the task this request opens, called with its id before
-    # any work on it starts; None on a chain no guard is holding a request for
-    opens: Callable[[str], None] | None = field(default=None, compare=False, repr=False)
+    # v1.1: the guard's record of the task this request opens, called with its id and its
+    # conversation's before any work on it starts; None on a chain no guard is holding a request for
+    opens: Callable[[str, str], None] | None = field(default=None, compare=False, repr=False)
 
     @property
     def scope(self) -> Link:
@@ -454,6 +454,9 @@ class Guard:
     revoked: RevocationCheck | None = None  # Chapter 7: re-checked on every call
     # task -> who sent it, the customer and its workload (Verified.holder)
     holders: dict[str, str] = field(default_factory=dict)
+    orders: dict[str, str] = field(default_factory=dict)  # task -> the skill it ordered
+    # conversation (contextId) -> the holder, claim and skill it was opened for (v1.1)
+    contexts: dict[str, tuple[str, str, str]] = field(default_factory=dict)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http" or scope["method"] != "POST":
@@ -503,41 +506,58 @@ class Guard:
             data.get("claim_id", ""))
         if problems := outside(verified.scope, skill, data, claim):
             raise DelegationRefused(self.me, "; ".join(problems))
+        if task_id:
+            self._continues(task_id, skill, data, claim)
+        elif message.context_id and self.contexts.get(message.context_id) != (
+                verified.holder, claim, skill):
+            raise DelegationRefused(self.me, "the conversation this order joins was not "
+                                             f"opened by {verified.holder} for {claim} "
+                                             f"and {skill}")
         if undoes := str(data.get("task", "")):  # Chapter 13: only its sender undoes it
             _, bound = self.tasks.get(undoes, ("", ""))
             if self.holders.get(undoes) != verified.holder or bound != claim:
                 raise DelegationRefused(self.me, f"task {undoes} was not sent by {peer} "
                                                  f"for {claim}")
-        return replace(verified, opens=partial(self._opened, verified, claim))
+        return replace(verified, opens=partial(self._opened, verified, claim, skill))
+
+    def _continues(self, task_id: str, skill: str, data: Mapping[str, Any],
+                   claim: str) -> None:
+        """A follow-up says more about the order that opened its task, and only that."""
+        if skill != self.orders.get(task_id):
+            raise DelegationRefused(self.me, f"task {task_id} was not ordered as {skill}")
+        if "claim_id" in data and data["claim_id"] != claim:
+            raise DelegationRefused(self.me, f"task {task_id} is for {claim}, not "
+                                             f"{data['claim_id']}")
 
     def _cancels_own_task(self, task_id: str, verified: Verified) -> bool:
         """A cancel only reduces authority: allowed under a dead chain, narrowly.
 
-        The task must be one this guard recorded, for the chain's person, and the call
-        must come from the workload that sent it.
+        The task must be one this guard recorded, for the chain's person and claim, and
+        the call must come from the workload that sent it.
         """
-        subject, _ = self.tasks.get(task_id, ("", ""))
-        return (subject == verified.subject
+        subject, claim = self.tasks.get(task_id, ("", ""))
+        return (subject == verified.subject and claim in verified.scope.claims
                 and self.holders.get(task_id) == verified.holder)
 
     def _owned(self, task_id: str, verified: Verified) -> str:
-        """A task is readable only under a chain for its customer, person and claim.
+        """A task is readable only by the workload that sent it, for the claim it was
+        sent for, under a chain for its person that grants the skill it ordered.
 
-        Since Chapter 13, also under a link that names the task, from the workload that
-        sent it: a compensation reads and cancels the one task it undoes. A task this
-        guard has no record of is nobody's, and hidden from everybody (v1.1).
+        Since Chapter 13, also under a link that names the task: a compensation reads and
+        cancels the one task it undoes. A task this guard has no record of is nobody's,
+        and hidden from everybody (v1.1).
         """
         subject, claim = self.tasks.get(task_id, ("", ""))
-        holder = self.holders.get(task_id, "")
-        named = task_id in verified.scope.tasks and claim in verified.scope.claims
-        if named and holder == verified.holder:
-            return claim
-        if (not subject or holder.split("/")[0] != verified.tenant
-                or subject != verified.subject or claim not in verified.scope.claims):
+        if (not subject or self.holders.get(task_id) != verified.holder
+                or claim not in verified.scope.claims):
             raise TaskHidden(task_id)
-        return claim
+        ordered = self.orders.get(task_id) in verified.scope.skills
+        if task_id in verified.scope.tasks or (subject == verified.subject and ordered):
+            return claim
+        raise TaskHidden(task_id)
 
-    def _opened(self, verified: Verified, claim: str, task_id: str) -> None:
+    def _opened(self, verified: Verified, claim: str, skill: str, task_id: str,
+                context_id: str) -> None:
         """A send reached a task: its first sender owns it, before any work runs on it.
 
         It used to be read off the answer, so a task whose answer was a stream, an error
@@ -545,6 +565,8 @@ class Guard:
         """
         self.tasks.setdefault(task_id, (verified.subject, claim))
         self.holders.setdefault(task_id, verified.holder)
+        self.orders.setdefault(task_id, skill)
+        self.contexts.setdefault(context_id, (verified.holder, claim, skill))
 
     def _entry(self, scope: Scope, rpc: Mapping[str, Any], refused: str,
                verified: Verified | None = None) -> dict[str, Any]:
